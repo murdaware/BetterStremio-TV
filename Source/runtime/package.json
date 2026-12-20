@@ -1,0 +1,1 @@
+{"name":"betterstremio-tv-overlay","private":true,"scripts":{"build":"node build-overlay.mjs","test":"node build-overlay.mjs && cd .. && node runtime/test-dom.cjs"},"devDependencies":{"jsdom":"26.1.0"}}
