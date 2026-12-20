@@ -163,6 +163,8 @@ try {
     $version = "$($latest.Major).$($latest.Minor).$($latest.Build+1)"
     $tag = "tv-patch-v$version"
     Step "Build $tag"
+    Step 'Scan for plugin updates'
+    Run $python @('Source/runtime/update-plugins.py')
     Run $node @('Source/runtime/build-overlay.mjs')
     $newPack = Join-Path $root 'BetterStremio-TV-PatchPack.next.zip'
     Run $python @('Source/repack.py',$pack,$newPack,$version)
