@@ -166,6 +166,19 @@ try {
     Step 'Scan for plugin updates'
     Run $python @('Source/runtime/update-plugins.py')
     Run $node @('Source/runtime/build-overlay.mjs')
+    $sdkRoots = @($env:ANDROID_SDK_ROOT,$env:ANDROID_HOME,"$env:LOCALAPPDATA\Android\Sdk")
+    $tools = $null
+    foreach ($sdk in $sdkRoots) {
+        if (-not $sdk) { continue }
+        $tools = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-Path (Join-Path $_.FullName 'apksigner.bat')) -and (Test-Path (Join-Path $_.FullName 'zipalign.exe')) -and (Test-Path (Join-Path $_.FullName 'd8.bat')) } | Sort-Object Name -Descending | Select-Object -First 1
+        if ($tools) { break }
+    }
+    if (-not $tools) { throw 'Install Android SDK Build-Tools 35 or newer using Android Studio SDK Manager.' }
+    $env:JAVA_HOME = Split-Path -Parent (Split-Path -Parent $java)
+    $platform = Get-ChildItem (Join-Path $sdk 'platforms') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^android-[0-9]+$' -and (Test-Path (Join-Path $_.FullName 'android.jar')) } | Sort-Object { [int]($_.Name -replace 'android-','') } -Descending | Select-Object -First 1
+    if (-not $platform) { throw 'Install an Android SDK platform using Android Studio SDK Manager.' }
+    Step 'Compile native TV settings and bridge'
+    Run $python @('Source/compile_bridge.py',(CommandPath 'javac.exe'),(Join-Path $tools.FullName 'd8.bat'),(Join-Path $platform.FullName 'android.jar'))
     $newPack = Join-Path $root 'BetterStremio-TV-PatchPack.next.zip'
     Run $python @('Source/repack.py',$pack,$newPack,$version)
     $pack = $newPack
@@ -188,15 +201,6 @@ try {
     Step 'Build and sign installable APKs'
     $apkWork = Join-Path ([IO.Path]::GetTempPath()) ('bstv-apk-'+[guid]::NewGuid().ToString())
     $null = New-Item -ItemType Directory -Path $apkWork
-    $sdkRoots = @($env:ANDROID_SDK_ROOT,$env:ANDROID_HOME,"$env:LOCALAPPDATA\Android\Sdk")
-    $tools = $null
-    foreach ($sdk in $sdkRoots) {
-        if (-not $sdk) { continue }
-        $tools = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-Path (Join-Path $_.FullName 'apksigner.bat')) -and (Test-Path (Join-Path $_.FullName 'zipalign.exe')) } | Sort-Object Name -Descending | Select-Object -First 1
-        if ($tools) { break }
-    }
-    if (-not $tools) { throw 'Install Android SDK Build-Tools 35 or newer using Android Studio SDK Manager.' }
-    $env:JAVA_HOME = Split-Path -Parent (Split-Path -Parent $java)
     $inputDir = Join-Path $root 'BaseAPKs'
     $null = New-Item -ItemType Directory -Force -Path $inputDir
     Run $python @('Source/build_release_apks.py',$pack,$inputDir,$apkWork)
@@ -221,7 +225,7 @@ try {
     # Explicit allowlist: never copy the private keystore or APK inputs.
     $dest = Join-Path $checkout 'Source'
     $null = New-Item -ItemType Directory -Force -Path $dest
-    foreach ($name in @('assets','dex','src','runtime','branding.apk','build_pack_114.py','make_pack.py','manifest_patch.py','patch_smali.py','test_runtime.py','verify_pack_114.py','repack.py','build_release_apks.py')) {
+    foreach ($name in @('assets','dex','src','runtime','branding.apk','build_pack_114.py','make_pack.py','manifest_patch.py','patch_smali.py','test_runtime.py','verify_pack_114.py','repack.py','build_release_apks.py','compile_bridge.py')) {
         $from = Join-Path $root "Source/$name"
         if (Test-Path $from -PathType Container) {
             $to = Join-Path $dest $name
