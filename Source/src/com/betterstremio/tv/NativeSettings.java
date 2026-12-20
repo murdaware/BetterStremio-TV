@@ -30,7 +30,7 @@ public final class NativeSettings {
         Update.check(app,false);
     }
     public static void initActivity(Activity a){app=a.getApplicationContext();activity=new WeakReference<>(a);Update.check(app,false);}
-    static boolean valid(String k){return k!=null&&k.length()<256&&(ENABLE.equals(k)||k.startsWith("betterstremio.plugin.v1."));}
+    static boolean valid(String k){return k!=null&&k.length()<256&&(ENABLE.equals(k)||"betterstremio.theme".equals(k)||k.startsWith("betterstremio.plugin.v1."));}
     static android.content.SharedPreferences prefs(){return app.getSharedPreferences("betterstremio-tv-prefs",Context.MODE_PRIVATE);}
     public static synchronized String get(String k){return app!=null&&valid(k)?prefs().getString(k,null):null;}
     public static synchronized void set(String k,String v){if(app!=null&&valid(k)&&v!=null&&v.length()<=65536)prefs().edit().putString(k,v).apply();}
@@ -65,12 +65,13 @@ public final class NativeSettings {
             state=NativeSettings.state(value);
         }
         void change(Object value){
-            if("enable".equals(type)){synchronized(NativeSettings.class){JSONObject e=enabled();try{e.put(id,value);set(ENABLE,e.toString());}catch(Exception ignored){}}}
+            if("theme".equals(type)){set("betterstremio.theme",String.valueOf(value));}
+            else if("enable".equals(type)){synchronized(NativeSettings.class){JSONObject e=enabled();try{e.put(id,value);set(ENABLE,e.toString());}catch(Exception ignored){}}}
             else set(key(id,field),pack(value));
             NativeSettings.writeState(state,value);
         }
         String display(Object v){
-            if("select".equals(type)){JSONArray options=schema.optJSONArray("options");if(options!=null)for(int i=0;i<options.length();i++){JSONObject o=options.optJSONObject(i);if(o!=null&&o.optString("value").equals(String.valueOf(v)))return o.optString("label",String.valueOf(v));}}
+            if("select".equals(type)||"theme".equals(type)){JSONArray options=schema.optJSONArray("options");if(options!=null)for(int i=0;i<options.length();i++){JSONObject o=options.optJSONObject(i);if(o!=null&&o.optString("value").equals(String.valueOf(v)))return o.optString("label",String.valueOf(v));}}
             String s=String.valueOf(v);return s.isEmpty()?"Not set":s;
         }
         void click(){
@@ -80,7 +81,7 @@ public final class NativeSettings {
             if("blocked".equals(type)){new AlertDialog.Builder(a).setTitle(label).setMessage(String.valueOf(NativeSettings.readState(state))).setPositiveButton("OK",null).show();return;}
             Object v=NativeSettings.readState(state);
             if(type.equals("toggle")||type.equals("enable")){change(!Boolean.TRUE.equals(v));return;}
-            if("select".equals(type)){
+            if("select".equals(type)||"theme".equals(type)){
                 JSONArray options=schema.optJSONArray("options");if(options==null||options.length()==0)return;
                 String[] labels=new String[options.length()],values=new String[options.length()];int selected=-1;
                 for(int i=0;i<options.length();i++){JSONObject o=options.optJSONObject(i);if(o==null)return;values[i]=o.optString("value");labels[i]=o.optString("label",values[i]);if(values[i].equals(v))selected=i;}
@@ -119,17 +120,23 @@ public final class NativeSettings {
         final String title;final ArrayList<Row> rows=new ArrayList<>();
         Group(String title){this.title=title;}
     }
-    static ArrayList<Group> groups(){
+    static ArrayList<Group> groups(){return groups(false);}
+    static ArrayList<Group> groups(boolean themes){
         ArrayList<Group> result=new ArrayList<>();
         Group runtime=new Group("BetterStremio TV");
         runtime.rows.add(new Row("","update","Runtime "+Update.version(app),"update","",new JSONObject()));
         runtime.rows.add(new Row("","apkupdate","Update via Manager","apkupdate","",new JSONObject()));result.add(runtime);
+        if(themes){
+            Group g=new Group("Themes");result.add(g);
+            JSONObject options=new JSONObject();try{JSONArray a=new JSONArray();for(String name:new String[]{"Default","AMOLED Black","Midnight Violet","Nord Frost"})a.put(new JSONObject().put("label",name).put("value",name));options.put("options",a);}catch(Exception ignored){}
+            String selected=get("betterstremio.theme");g.rows.add(new Row("","theme","BetterStremio overlay theme","theme",selected==null?"Default":selected,options));return result;
+        }
         try{
             JSONArray schema=Update.schema(app);
             JSONObject enabled=enabled();
             for(int i=0;i<schema.length();i++){
                 JSONObject p=schema.getJSONObject(i);String id=p.getString("id"),title=p.getString("title");
-                Group g=new Group(title);result.add(g);
+                Group g=new Group(title+(p.optString("version").isEmpty()?"":" · v"+p.optString("version")));result.add(g);
                 if(!p.optString("error").isEmpty()){g.rows.add(new Row(id,"blocked",title,"blocked",p.optString("error"),new JSONObject()));continue;}
                 g.rows.add(new Row(id,"enabled","Enable "+title,"enable",enabled.optBoolean(id,false),new JSONObject()));
                 JSONArray fields=p.getJSONArray("fields");
@@ -177,14 +184,22 @@ public final class NativeSettings {
         // Native LazyColumn + one native row per plugin option; state updates in place.
         try{
             Method remember=composer.getClass().getMethod("P");Object old=remember.invoke(composer);
-            if(!(old instanceof ArrayList)){
-                old=groups();composer.getClass().getMethod("j0",Object.class).invoke(composer,old);
+            if(!(old instanceof Object[])){
+                old=new Object[]{state(false),groups(false),groups(true)};composer.getClass().getMethod("j0",Object.class).invoke(composer,old);
             }
-            final ArrayList<Group> gs=(ArrayList<Group>)old;
+            final Object[] tabs=(Object[])old;
+            final boolean themes=Boolean.TRUE.equals(readState(tabs[0]));
+            final ArrayList<Group> gs=(ArrayList<Group>)tabs[themes?2:1];
             Object scopeFn=fn("on2",args->{
                 Object scope=args[0];int key=0x5b570600;
+                Object tabItem=fn("do2",a->{
+                    for(boolean target:new boolean[]{false,true}){
+                        String label=(target?"Themes":"Plugins")+(target==themes?" (selected)":"");
+                        callStatic("j91","c",new String[]{"im4","java.lang.Integer","ai5","java.lang.String","ja","boolean","boolean","boolean","mn2","sp2","int","int"},null,null,null,label,null,false,true,false,fn("mn2",ignored->{writeState(tabs[0],target);return unit();}),a[1],0,55);
+                    }return unit();});
+                callStatic("bw3","Z",new String[]{"bw3","eu0"},scope,composeLambda(0x5b570599,tabItem));
                 for(Group g:gs){
-                    final int sectionKey=key++;
+                    final int sectionKey=key+++(themes?0x400:0);
                     Object item=fn("do2",a->{
                         Object content=composeContent(sectionKey+0x100,fn("co2",inner->{
                             for(Row r:g.rows)r.render(inner[0]);

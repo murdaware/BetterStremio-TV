@@ -21,7 +21,8 @@ for(const name of fs.readdirSync(path.join(dir,'plugins')).filter(x=>x.endsWith(
  new vm.Script('('+source+'\n)');
  const error=name==='auto-pick-source.plugin.js'?'Desktop DOM-based plugin: needs a native stream-list adapter.':'';
  const schema=vm.runInNewContext('('+source+'\n)',Object.create(null),{timeout:1000}).settings||[];
- settings.push({id:'plugin:'+name,title,error,fields:schema});
+ const version=source.match(/@version\s+([^\r\n*]+)/)?.[1].trim()||"";
+ settings.push({version,id:'plugin:'+name,title,error,fields:schema});
  entries.push('{'+JSON.stringify({id:'plugin:'+name,kind:'plugin',name,title,defaultEnabled:false,error}).slice(1,-1)+',factory:()=>('+source+'\n)}');
 }
 const code=[toolkit,manager,'const BSTV_ENTRIES=['+entries.join(',')+'];',fs.readFileSync(path.join(dir,'overlay.js'),'utf8')].join('\n');

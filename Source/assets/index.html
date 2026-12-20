@@ -1364,6 +1364,10 @@ api.events.on(document,'click',e=>{if(e.isTrusted&&e.target instanceof Element&&
     setItem(k,v){native.prefSet(k,v);localStorage.setItem(k,v);},
     removeItem(k){native.prefRemove(k);localStorage.removeItem(k);}
   }:localStorage;
+  const palettes={"AMOLED Black":["#000000","#151515","#eeeeee"],"Midnight Violet":["#171027","#382657","#c7adff"],"Nord Frost":["#202b38","#35495e","#a9d9ef"]};
+  const themeStyle=document.createElement('style');document.head.append(themeStyle);
+  function syncTheme(){const p=palettes[storage.getItem('betterstremio.theme')];themeStyle.textContent=p?`#bs-panel,#bs-actions,#bs-wp-panel{background:${p[0]}!important} #bs-panel button,#bs-actions button,#bs-wp-panel button{background:${p[1]}!important;border-color:${p[2]}!important} #bs-panel button:focus,#bs-actions button:focus,#bs-wp-panel button:focus{outline-color:${p[2]}!important}`:'';}
+  syncTheme();setInterval(syncTheme,1000);
   const manager=createModManager(BSTV_ENTRIES,{storage,document,window,log:(...x)=>console.log('[BetterStremio TV]',...x)});
   manager.initialize();
   window.BSTVSyncPrefs=()=>manager.syncFromStorage();
