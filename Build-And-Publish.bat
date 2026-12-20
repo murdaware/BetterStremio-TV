@@ -183,6 +183,33 @@ try {
     if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $pub -Algorithm SHA256).Hash) { throw 'Wrong signing key: the installed Manager will reject this certificate.' }
     Step 'Sign and verify patch pack'
     Run $java @((Join-Path $root 'SignPack.java'),$key,$pack,$sig)
+    Step 'Build and sign installable APKs'
+    $apkWork = Join-Path ([IO.Path]::GetTempPath()) ('bstv-apk-'+[guid]::NewGuid().ToString())
+    $null = New-Item -ItemType Directory -Path $apkWork
+    $sdkRoots = @($env:ANDROID_SDK_ROOT,$env:ANDROID_HOME,"$env:LOCALAPPDATA\Android\Sdk")
+    $tools = $null
+    foreach ($sdk in $sdkRoots) {
+        if (-not $sdk) { continue }
+        $tools = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-Path (Join-Path $_.FullName 'apksigner.bat')) -and (Test-Path (Join-Path $_.FullName 'zipalign.exe')) } | Sort-Object Name -Descending | Select-Object -First 1
+        if ($tools) { break }
+    }
+    if (-not $tools) { throw 'Install Android SDK Build-Tools 35 or newer using Android Studio SDK Manager.' }
+    $env:JAVA_HOME = Split-Path -Parent (Split-Path -Parent $java)
+    $inputDir = Join-Path $root 'BaseAPKs'
+    $null = New-Item -ItemType Directory -Force -Path $inputDir
+    Run $python @('Source/build_release_apks.py',$pack,$inputDir,$apkWork)
+    $apkAssets = @()
+    foreach ($unsigned in (Get-ChildItem $apkWork -Filter '*.unsigned.apk')) {
+        $name = $unsigned.Name.Replace('.unsigned.apk','.apk')
+        $aligned = Join-Path $apkWork 'aligned.tmp.apk'
+        $output = Join-Path $apkWork $name
+        Run (Join-Path $tools.FullName 'zipalign.exe') @('-P','16','-f','4',$unsigned.FullName,$aligned)
+        Run (Join-Path $tools.FullName 'apksigner.bat') @('sign','--ks',$key,'--ks-key-alias',$alias,'--ks-pass','env:BS_KEY_PASSWORD','--key-pass','env:BS_KEY_PASSWORD','--out',$output,$aligned)
+        Run (Join-Path $tools.FullName 'zipalign.exe') @('-c','-P','16','4',$output)
+        Run (Join-Path $tools.FullName 'apksigner.bat') @('verify','--verbose','--print-certs',$output)
+        $apkAssets += $output
+    }
+    if (-not $apkAssets.Count) { throw 'No APKs built.' }
     Remove-Item Env:BS_KEY_PASSWORD -ErrorAction SilentlyContinue
     Run $java @((Join-Path $root 'VerifyPack.java'),$pub,$pack,$sig)
     Step 'Push source code (isolated clone)'
@@ -192,7 +219,7 @@ try {
     # Explicit allowlist: never copy the private keystore or APK inputs.
     $dest = Join-Path $checkout 'Source'
     $null = New-Item -ItemType Directory -Force -Path $dest
-    foreach ($name in @('assets','dex','src','runtime','branding.apk','build_pack_114.py','make_pack.py','manifest_patch.py','patch_smali.py','test_runtime.py','verify_pack_114.py','repack.py')) {
+    foreach ($name in @('assets','dex','src','runtime','branding.apk','build_pack_114.py','make_pack.py','manifest_patch.py','patch_smali.py','test_runtime.py','verify_pack_114.py','repack.py','build_release_apks.py')) {
         $from = Join-Path $root "Source/$name"
         if (Test-Path $from -PathType Container) {
             $to = Join-Path $dest $name
@@ -216,9 +243,12 @@ try {
     $releasePack = Join-Path $releaseDir 'BetterStremio-TV-PatchPack.zip'
     Copy-Item $pack $releasePack
     Copy-Item $sig "$releasePack.sig"
-    Run $gh @('release','create',$tag,$releasePack,"$releasePack.sig",'--repo',$repo,'--target',$commit,'--latest=true','--title',"BetterStremio TV patches $version",'--notes',"Updated 1.14.1 patch; retains legacy variants.")
+    Run $gh (@('release','create',$tag,$releasePack,"$releasePack.sig") + $apkAssets + @('--repo',$repo,'--target',$commit,'--latest=true','--title',"BetterStremio TV patches $version",'--notes',"Updated 1.14.1 patch; retains legacy variants; includes signed APKs.") )
     Copy-Item $releasePack (Join-Path $root 'BetterStremio-TV-PatchPack.zip') -Force
     Copy-Item "$releasePack.sig" (Join-Path $root 'BetterStremio-TV-PatchPack.zip.sig') -Force
+    $outDir = Join-Path $root "Releases/$tag"
+    $null = New-Item -ItemType Directory -Force -Path $outDir
+    Copy-Item $apkAssets -Destination $outDir -Force
     Remove-Item $pack,$sig -Force
     Write-Host "Published: https://github.com/$repo/releases/tag/$tag" -ForegroundColor Green
     Write-Host 'Open your existing Manager and select Build / Update BetterStremio.'
@@ -227,6 +257,7 @@ try {
     $exitCode = 1
 } finally {
     Remove-Item Env:BS_KEY_PASSWORD -ErrorAction SilentlyContinue
+    if ($apkWork -and (Test-Path $apkWork)) { Remove-Item $apkWork -Recurse -Force -ErrorAction SilentlyContinue }
     if ($checkout -and (Test-Path $checkout)) { Remove-Item $checkout -Recurse -Force -ErrorAction SilentlyContinue }
     if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
