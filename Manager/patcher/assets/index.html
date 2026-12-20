@@ -1,0 +1,1474 @@
+<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https: wss:; img-src data: https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><style>body{margin:0;background:transparent;color:white;font:18px system-ui}button,input,select{font:inherit;color:white;background:#332c40;border:1px solid #a48de7;border-radius:8px;padding:9px}button:focus-visible,input:focus-visible,select:focus-visible{outline:4px solid #c7adff}#bs-panel{position:fixed;inset:0;overflow:auto;background:#1c1829;padding:24px;z-index:2147483647;box-sizing:border-box}html,body{width:100%;height:100%}button:focus,input:focus,select:focus{outline:4px solid #c7adff;outline-offset:2px;background:#564879}#bs-update-status{font-size:14px;max-width:230px}body.bs-native-player #bs-wp-launch{display:none!important}#bs-panel[hidden]{display:none}#bs-panel header{display:flex;align-items:center;gap:15px}#bs-panel header strong{flex:1;font-size:24px}#bs-list>section{border-top:1px solid #676070;padding:12px;display:grid;grid-template-columns:1fr auto;gap:10px}#bs-list small,#bs-list label{grid-column:1/-1}#bs-list label{display:flex;gap:12px;justify-content:space-between}#bs-list small{color:#e2c3a2}</style></head><body><div id="bs-panel" hidden><header><strong>BetterStremio TV</strong><button id="bs-update">Check for updates</button><span id="bs-update-status" aria-live="polite"></span></header><div id="bs-list"></div></div><script>// Serialized into the renderer. Plugins are trusted code; this is lifecycle tooling, not a sandbox.
+function createPluginToolkit({record, document:doc, window:win, storage, log, addStyle, addPatch, toastHost}) {
+  const apiVersion='1.2.0';
+  let active=true;
+  const cleanups=new Set(), onChanges=new Map();
+  const report=(...args)=>log(record.title,...args);
+  function dispose(fn) {
+    if(typeof fn!=='function')throw TypeError('Expected cleanup function');
+    let once=true;
+    const run=()=>{if(!once)return;once=false;cleanups.delete(run);try{fn();}catch(e){report('Cleanup error',e);}};
+    if(active)cleanups.add(run);else run();
+    return run;
+  }
+  function cleanup(){
+    if(!active)return;active=false;
+    for(const fn of [...cleanups].reverse())fn();
+    onChanges.clear();
+  }
+  function ensure(){if(!active)throw Error('Plugin is no longer active');}
+  function invoke(fn,...args){if(active)try{return fn(...args);}catch(e){report('Callback error',e);}}
+  function on(target,type,listener,options){
+    ensure();if(!target?.addEventListener||typeof listener!=='function')throw TypeError('Invalid event target or listener');
+    const guarded=function(event){if(active)try{listener.call(this,event);}catch(e){report('Event listener error',e);}};
+    target.addEventListener(type,guarded,options);return dispose(()=>target.removeEventListener(type,guarded,options));
+  }
+  function timeout(fn,ms=0){
+    ensure();let cancel;const id=win.setTimeout(()=>{cancel();invoke(fn);},ms);cancel=dispose(()=>win.clearTimeout(id));return cancel;
+  }
+  function interval(fn,ms=1000){
+    ensure();const id=win.setInterval(()=>invoke(fn),ms);return dispose(()=>win.clearInterval(id));
+  }
+  function create(tag,options={}){
+    ensure();const el=doc.createElement(tag);
+    if(options.text!==undefined)el.textContent=String(options.text);
+    if(options.className)el.className=options.className;
+    for(const [key,value] of Object.entries(options.attrs||{})){if(value!==undefined&&value!==null)el.setAttribute(key,String(value));}
+    if(options.style)Object.assign(el.style,options.style);
+    for(const child of options.children||[])el.append(child);
+    return el;
+  }
+  function mount(parent,node){ensure();const host=typeof parent==='string'?doc.querySelector(parent):parent;if(!host)throw Error('Mount target not found');host.append(node);return dispose(()=>node.remove());}
+  function observe(selector,callback,{root=doc, attributes=false}={}){
+    ensure();if(typeof callback!=='function')throw TypeError('Expected callback');
+    const matched=new Map();let queued=false,ended=false;
+    const scan=()=>{
+      queued=false;if(ended||!active)return;
+      const found=new Set(root.querySelectorAll(selector));
+      if(root.matches?.(selector))found.add(root);
+      for(const [el,remove] of matched)if(!found.has(el)){matched.delete(el);remove?.();}
+      for(const el of found)if(!matched.has(el)){const teardown=invoke(callback,el);matched.set(el,typeof teardown==='function'?dispose(teardown):null);}
+    };
+    const schedule=()=>{if(!queued){queued=true;win.queueMicrotask(scan);}};
+    const observer=new win.MutationObserver(schedule);
+    observer.observe(root===doc?doc.documentElement:root,{childList:true,subtree:true,attributes});
+    const stop=dispose(()=>{ended=true;observer.disconnect();for(const remove of matched.values())remove?.();matched.clear();});
+    try{scan();}catch(e){stop();throw e;}
+    return stop;
+  }
+  function waitFor(selector,{root=doc,timeout:wait=10000}={}){
+    ensure();const existing=root.querySelector(selector);if(existing)return Promise.resolve(existing);
+    return new Promise(resolve=>{
+      let stop, cancel, disposed;
+      const finish=value=>{resolve(value);stop?.();cancel?.();disposed?.();};
+      disposed=dispose(()=>resolve(null));
+      stop=observe(selector,el=>finish(el),{root});
+      cancel=timeout(()=>finish(null),Math.max(0,wait));
+    });
+  }
+  const keyPrefix='betterstremio.plugin.v1.'+encodeURIComponent(record.id)+'.';
+  const memory=new Map();
+  const validKey=key=>{if(typeof key!=='string'||!/^[a-zA-Z0-9_.-]{1,100}$/.test(key))throw Error('Invalid storage key');return key;};
+  function get(key,fallback=null){validKey(key);if(memory.has(key))return JSON.parse(memory.get(key));try{const raw=storage?.getItem(keyPrefix+key);if(raw!=null){const value=JSON.parse(raw);memory.set(key,raw);return value;}}catch(e){report('Storage read failed',e);}return fallback;}
+  function set(key,value){ensure();validKey(key);const raw=JSON.stringify(value);if(raw===undefined||raw.length>65536)throw Error('Storage values must be JSON and at most 64 KiB');memory.set(key,raw);try{if(!storage)throw Error('Storage unavailable');storage.setItem(keyPrefix+key,raw);return true;}catch(e){report('Storage write failed',e);return false;}}
+  function remove(key){ensure();validKey(key);memory.delete(key);try{storage?.removeItem(keyPrefix+key);return !!storage;}catch(e){report('Storage remove failed',e);return false;}}
+  const schema=new Map();
+  function validateValue(field,v){
+    if(field.type==='toggle')return typeof v==='boolean';
+    if(field.type==='text')return typeof v==='string'&&v.length<=(field.maxLength||1000);
+    if(field.type==='number')return typeof v==='number'&&Number.isFinite(v)&&(field.min===undefined||v>=field.min)&&(field.max===undefined||v<=field.max);
+    if(field.type==='select')return field.options.some(o=>o.value===v);
+    return false;
+  }
+  function configure(fields){
+    if(fields===undefined)return;if(!Array.isArray(fields)||fields.length>40)throw Error('settings must be an array of up to 40 fields');
+    for(const input of fields){
+      const key=validKey(input.key);if(key.length>90)throw Error('Setting key too long');if(schema.has(key))throw Error('Duplicate setting '+key);
+      const f={key,label:String(input.label||key).slice(0,120),description:String(input.description||'').slice(0,300),type:input.type,defaultValue:input.defaultValue};
+      if(f.type==='select'){
+        if(!Array.isArray(input.options)||!input.options.length||input.options.length>50)throw Error('Select needs options: '+key);
+        f.options=input.options.map(o=>{if(typeof o.value!=='string')throw Error('Select values must be strings');return {value:o.value,label:String(o.label||o.value).slice(0,120)};});
+      }
+      if(f.type==='number'){for(const k of ['min','max','step'])if(Number.isFinite(input[k]))f[k]=input[k];}
+      if(f.type==='text'&&Number.isInteger(input.maxLength))f.maxLength=Math.max(1,Math.min(1000,input.maxLength));
+      if(!validateValue(f,f.defaultValue))throw Error('Invalid default for '+key);
+      schema.set(key,f);
+    }
+  }
+  function getSetting(key){const f=schema.get(key);if(!f)throw Error('Unknown setting: '+key);const v=get('setting.'+key,f.defaultValue);return validateValue(f,v)?v:f.defaultValue;}
+  function setSetting(key,value){ensure();const f=schema.get(key);if(!f||!validateValue(f,value))return false;const old=getSetting(key);set('setting.'+key,value);if(old!==value)for(const callback of onChanges.get(key)||[])invoke(callback,value,old);return true;}
+  function onSetting(key,fn){ensure();if(!schema.has(key)||typeof fn!=='function')throw Error('Invalid setting or listener');const list=onChanges.get(key)||new Set();onChanges.set(key,list);list.add(fn);return dispose(()=>list.delete(fn));}
+  function button(label,handler,options={}){
+    const el=create('button',{text:label,attrs:{type:'button',...options.attrs},style:{background:'#7357cc',color:'#fff',border:'1px solid #a993ea',borderRadius:'8px',padding:'8px 13px',cursor:'pointer',font:'inherit',...options.style}});
+    if(handler)on(el,'click',handler);return el;
+  }
+  function toast(message,{duration=3500,kind='info'}={}){
+    ensure();const host=toastHost();
+    const el=create('div',{attrs:{role:kind==='error'?'alert':'status'},style:{maxWidth:'340px',padding:'12px 16px',marginTop:'8px',borderRadius:'10px',border:'1px solid '+({success:'#6ab69c',error:'#c58693'}[kind]||'#9380cf'),background:'#252134',color:'#f5f3ff',boxShadow:'0 6px 20px #0007',font:'500 14px system-ui',pointerEvents:'auto',overflowWrap:'anywhere'}});
+    el.textContent=String(message);host.append(el);
+    let cancel;const close=dispose(()=>{cancel?.();el.remove();if(!host.children.length)host.remove();});
+    cancel=timeout(close,Math.max(200,Math.min(30000,Number(duration)||3500)));return close;
+  }
+  function routeChange(callback){let last=win.location.hash;const check=()=>{const next=win.location.hash;if(next!==last){const before=last;last=next;invoke(callback,next,before);}};const a=on(win,'hashchange',check),b=on(win,'popstate',check);return dispose(()=>{a();b();});}
+  // Stremio's React ControlBar receives its native engine's time (milliseconds)
+  // and callbacks. Resolve current committed Fiber props without modifying React.
+  // Fall back to a real HTML video only when one is present, never fake a seek.
+  function playerState(){return win.__bstvPlayer.state();}
+  function playerSeek(secs){return win.__bstvPlayer.seek(secs);}
+  function playerPause(){return win.__bstvPlayer.pause();}
+  function playerPlay(){return win.__bstvPlayer.play();}
+  async function nativeCall(){throw Error("Desktop IPC is not available on TV");}
+  const api=Object.freeze({
+    native:Object.freeze({async connect(name){ensure();const handle=await nativeCall('ipc.connect',{name});const close=dispose(()=>{void nativeCall('ipc.close',{handle}).catch(()=>{});});ensure();return Object.freeze({write(data){ensure();return nativeCall('ipc.write',{handle,data});},read(){ensure();return nativeCall('ipc.read',{handle});},close});}}),
+    version:apiVersion,plugin:Object.freeze({id:record.id,name:record.title}),
+    addStyle(css){ensure();return addStyle(css);},onDispose:dispose,log:report,
+    dom:Object.freeze({query:(s,root=doc)=>root.querySelector(s),queryAll:(s,root=doc)=>[...root.querySelectorAll(s)],create,mount,watch:observe,waitFor}),
+    events:Object.freeze({on}),
+    timers:Object.freeze({timeout,interval}),
+    storage:Object.freeze({get,set,remove}),
+    settings:Object.freeze({get:getSetting,set:setSetting,onChange:onSetting}),
+    player:Object.freeze({state:playerState,seek:playerSeek,pause:playerPause,play:playerPlay}),
+    routes:Object.freeze({current:()=>win.location.hash,onChange:routeChange}),
+    ui:Object.freeze({button,toast}),
+    patch:Object.freeze({before(target,method,fn){ensure();return dispose(addPatch(target,method,'before',fn,record.title));},after(target,method,fn){ensure();return dispose(addPatch(target,method,'after',fn,record.title));}})
+  });
+  return {api,configure,cleanup,snapshot:()=>[...schema.values()].map(f=>({...f,value:getSetting(f.key)})),setSetting};
+}
+
+// Serialized into the renderer. Keep this function self-contained.
+function createModManager(entries, {storage, document, window = globalThis, toolkitFactory = createPluginToolkit, log = ()=>{}, stateKey = 'betterstremio.preferences.v2'} = {}) {
+  const state = Object.create(null);
+  let persistent = true;
+  try {
+    if (!storage) throw Error('no storage');
+    const stored = JSON.parse(storage.getItem(stateKey) || '{}');
+    for (const [id, value] of Object.entries(stored || {})) if (typeof value === 'boolean') state[id] = value;
+  } catch { persistent = false; }
+  const records = new Map(entries.map(entry => [entry.id, {...entry, enabled:false, cleanup:[], runtimeError:''}]));
+  let alive = true, noticeHost=null;
+  const themeStyles = new Set();
+  let themeObserver = null;
+  let themeTimer = null;
+  function themeAllowed() {
+    const route = String(window.location?.hash || '');
+    return /^#\/(?!player(?:[/?#]|$))/.test(route);
+  }
+  function syncThemes() {
+    const allowed = themeAllowed();
+    for (const el of themeStyles) {
+      const media = allowed ? 'all' : 'not all';
+      if (el.media !== media) el.media = media;
+      if (el.sheet && el.sheet.disabled === allowed) el.sheet.disabled = !allowed;
+    }
+  }
+  function stopWatchingThemes() {
+    themeObserver?.disconnect(); themeObserver = null;
+    if (themeTimer !== null) window.clearInterval?.(themeTimer);
+    themeTimer = null;
+    window.removeEventListener?.('hashchange', syncThemes);
+    window.removeEventListener?.('popstate', syncThemes);
+  }
+  function keepThemesLast() {
+    syncThemes();
+    const head = document.head;
+    if (!head?.children || !themeStyles.size) return;
+    const styles = [...themeStyles];
+    const children = [...head.children];
+    if (styles.every((el,i)=>children[children.length-styles.length+i]===el)) return;
+    for (const el of styles) head.append(el);
+  }
+  function watchThemes() {
+    if (themeTimer !== null || themeObserver) return;
+    window.addEventListener?.('hashchange', syncThemes);
+    window.addEventListener?.('popstate', syncThemes);
+    themeTimer = window.setInterval?.(syncThemes, 100) ?? null;
+    if (window.MutationObserver) {
+      themeObserver = new window.MutationObserver(keepThemesLast);
+      themeObserver.observe(document.head,{childList:true});
+    }
+  }
+  const patches=new WeakMap();
+  // Multiple addons can patch the same own method; removing one keeps the others.
+  function addPatch(target,key,kind,hook,title){
+    if(!target||typeof hook!=='function')throw TypeError('Expected a target object and hook');
+    let methods=patches.get(target);if(!methods){methods=new Map();patches.set(target,methods);}
+    let entry=methods.get(key);
+    if(!entry){
+      const descriptor=Object.getOwnPropertyDescriptor(target,key);
+      if(!descriptor||typeof descriptor.value!=='function'||(!descriptor.writable&&!descriptor.configurable))throw Error('Patch target must be an own writable method');
+      entry={descriptor,before:[],after:[]};
+      entry.wrapper=function(...args){
+        for(const patch of [...entry.before])try{const result=patch.hook(this,args);if(Array.isArray(result))args=result;}catch(e){log('Patch error:',patch.title,e);}
+        let result=Reflect.apply(descriptor.value,this,args);
+        for(const patch of [...entry.after])try{const replacement=patch.hook(this,args,result);if(replacement!==undefined)result=replacement;}catch(e){log('Patch error:',patch.title,e);}
+        return result;
+      };
+      Object.defineProperty(target,key,{...descriptor,value:entry.wrapper});methods.set(key,entry);
+    }else if(target[key]!==entry.wrapper)throw Error('Target was changed by another script');
+    const patch={hook,title};entry[kind].push(patch);
+    return ()=>{const list=entry[kind],i=list.indexOf(patch);if(i>=0)list.splice(i,1);
+      if(!entry.before.length&&!entry.after.length){if(target[key]===entry.wrapper)Object.defineProperty(target,key,entry.descriptor);methods.delete(key);}
+    };
+  }
+  function toastHost(){
+    if(noticeHost?.isConnected)return noticeHost;
+    noticeHost=document.createElement('div');
+    noticeHost.dataset.betterstremioToasts='true';
+    Object.assign(noticeHost.style,{position:'fixed',bottom:'20px',right:'20px',zIndex:'2147483002',pointerEvents:'none'});
+    document.body.append(noticeHost);return noticeHost;
+  }
+  const persist = () => {
+    try { if (!storage) throw Error('no storage'); storage.setItem(stateKey, JSON.stringify(state)); persistent = true; }
+    catch { persistent = false; }
+  };
+  const stop = record => {
+    for (const fn of record.cleanup.splice(0).reverse()) {
+      try { fn(); } catch (error) { log('Cleanup error:',record.name,error); }
+    }
+    record.toolkit=null;
+    record.enabled = false;
+  };
+  function start(record) {
+    if (record.error || record.enabled || !alive) return false;
+    const addStyle = css => {
+      if (typeof css !== 'string') throw new TypeError('CSS must be a string');
+      const el = document.createElement('style');
+      el.dataset.betterstremio = record.id;
+      el.textContent = css;
+      if (record.kind === 'theme') el.media = themeAllowed() ? 'all' : 'not all';
+      document.head.append(el);
+      // Detect stylesheet rejection (e.g. CSP); leave no orphan.
+      if ('sheet' in el && !el.sheet) { el.remove(); throw Error('Stylesheet was blocked by this web page'); }
+      const remove = () => {el.remove();const i=record.cleanup.indexOf(remove);if(i>=0)record.cleanup.splice(i,1);};
+      record.cleanup.push(remove);
+      return remove;
+    };
+    try {
+      record.runtimeError = '';
+      if (record.kind === 'theme') {
+        const remove = addStyle(record.css);
+        const el = document.head.lastElementChild;
+        if (el?.dataset?.betterstremio === record.id) {
+          themeStyles.add(el);
+          record.cleanup.push(()=>{
+            themeStyles.delete(el);
+            if (!themeStyles.size) stopWatchingThemes();
+          });
+          watchThemes();keepThemesLast();
+        }
+      } else {
+        const plugin = record.factory();
+        if (!plugin || typeof plugin.start !== 'function') throw Error('Plugin must export an object with start(api)');
+        const toolkit=toolkitFactory({record,document,window,storage,log,addStyle,addPatch,toastHost});
+        record.toolkit=toolkit;
+        record.cleanup.push(toolkit.cleanup);
+        toolkit.configure(plugin.settings);
+        const api=toolkit.api;
+        const disposer = plugin.start(api);
+        if (typeof disposer === 'function') api.onDispose(disposer);
+        else if (disposer && typeof disposer.then === 'function') {
+          Promise.resolve(disposer).then(fn=>{ if(typeof fn==='function') { if(record.enabled&&alive) record.cleanup.push(fn); else fn(); }}).catch(e=>log('Async cleanup error',record.name,e));
+          throw Error('Plugin start must be synchronous');
+        }
+      }
+      record.enabled = true;
+      return true;
+    } catch(error) {
+      record.runtimeError = String(error?.message || error).slice(0,300);
+      stop(record);
+      log('Addon failed:',record.name,record.runtimeError);
+      return false;
+    }
+  }
+  function setEnabled(id, enabled) {
+    if (!alive || typeof enabled !== 'boolean' || !records.has(id)) return false;
+    const record = records.get(id);
+    if (record.error && enabled) return false;
+    if (enabled) { if (!record.enabled) start(record); }
+    else { stop(record); record.runtimeError = ''; }
+    state[id] = record.enabled;
+    persist();
+    return record.enabled === enabled;
+  }
+  return Object.freeze({
+    initialize() {
+      for (const record of records.values()) {
+        const desired = Object.hasOwn(state,record.id) ? state[record.id] : record.defaultEnabled;
+        if (desired) start(record);
+      }
+    },
+    setEnabled,
+    syncFromStorage() {
+      let desired;try{desired=JSON.parse(storage.getItem(stateKey)||'{}');}catch{return;}
+      for(const r of records.values()){
+        const enabled=typeof desired[r.id]==='boolean'?desired[r.id]:r.defaultEnabled;
+        if(enabled&&!r.enabled&&!r.error)start(r);else if(!enabled&&r.enabled)stop(r);
+        state[r.id]=r.enabled;
+        if(r.enabled&&r.toolkit)for(const field of r.toolkit.snapshot()){
+          try{const raw=storage.getItem('betterstremio.plugin.v1.'+encodeURIComponent(r.id)+'.setting.'+field.key);
+            if(raw!==null){const v=JSON.parse(raw);if(v!==field.value)r.toolkit.setSetting(field.key,v);}
+          }catch{}
+        }
+      }
+    },
+    setSetting(id,key,value) {const record=records.get(id);return !!record?.enabled&&!!record.toolkit?.setSetting(key,value);},
+    snapshot(kind) {
+      return [...records.values()].filter(x=>!kind||x.kind===kind).map(({id,name,title,description,kind,enabled,error,runtimeError,toolkit})=>({id,name,title,description,kind,enabled,error:error||runtimeError||'',blocked:!!error,settings:enabled&&toolkit?toolkit.snapshot():[]}));
+    },
+    get persistent() { return persistent; },
+    dispose() { if (!alive) return;alive=false;for(const record of [...records.values()].reverse()) stop(record); }
+  });
+}
+
+const BSTV_ENTRIES=[{"id":"plugin:auto-pick-source.plugin.js","kind":"plugin","name":"auto-pick-source.plugin.js","title":"Auto Pick Source","defaultEnabled":false,"error":"Desktop DOM-based plugin: needs a native stream-list adapter.",factory:()=>(/*
+ * @name Auto Pick Source
+ * @description One-click movie and episode playback with manual source selection.
+ * @version 2.2.0
+ */
+({settings:[],start(api){
+const streamSel='[class*="stream-container"],[class*="stream-item"],[data-testid="stream"],[data-testid="stream-item"],a[href*="#/player/"]';
+const visible=e=>e.getClientRects().length>0;
+const text=e=>(e.innerText||e.textContent||'').trim();
+const detail=()=>{const m=api.routes.current().match(/^#\/detail\/(movie|series)\/([^/?]+)(?:\/([^/?]+))?/);if(!m)return null;try{return {type:m[1],id:decodeURIComponent(m[2]),video:m[3]?decodeURIComponent(m[3]):null};}catch{return null;}};
+const quality=t=>/\b1080[pi]?\b|\bfull[ -]?hd\b/i.test(t)?1080:/\b(?:2160p?|4k|uhd)\b/i.test(t)?2160:0;
+function size(t){const m=t.match(/(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB)\b/i);return m?Number(m[1].replace(',','.'))*({tb:1000,tib:1099.51,gb:1,gib:1.07374,mb:.001,mib:.00104858,kb:.000001,kib:.000001024}[m[2].toLowerCase()]):Infinity;}
+function rows(){const all=[...document.querySelectorAll(streamSel)].filter(visible);return all.filter(e=>!all.some(x=>x!==e&&e.contains(x))).map(e=>{const t=text(e)||text(e.parentElement);return {e,t,q:quality(t),size:size(t)};}).filter(r=>r.t&&!r.e.closest('[data-bs-autopick]')&&!r.e.matches(':disabled,[aria-disabled="true"]')&&!/^(loading|no streams|no sources)/i.test(r.t));}
+function choose(r){return r.find(x=>x.q===1080)||(r.every(x=>x.q===2160)?r.reduce((a,b)=>b.size<a.size?b:a):r[0]);}
+let history=api.storage.get('watchHistory',{})||{},lastSave=0,pending=null,controls=null,manualRoute=null,panel=null;
+function save(){const s=api.player.state();if(!s||!s.titleKey||!s.episodeKey||!Number.isFinite(s.duration)||s.duration<=0||!Number.isFinite(s.time)||s.time<5)return;const key=s.titleKey.replace(/^series:/,'');const ep=s.episodeKey.match(/(?:^|:)(\d+):(\d+)$/);if(!ep)return;const id=key.match(/tt\d+/)?.[0]||key;history[id]={season:+ep[1],episode:+ep[2],time:s.time,duration:s.duration,done:s.time/s.duration>=.95|| (Number.isFinite(s.outro)&&s.outro>0&&s.time>=s.outro)};api.storage.set('watchHistory',history);}
+function episodes(d){return [...document.querySelectorAll('a[href*="#/detail/series/"]')].map(e=>{let h;try{h=decodeURIComponent(e.getAttribute('href'));}catch{return null;}const m=h.match(/#\/detail\/series\/([^/]+)\/([^/?]+):(\d+):(\d+)/);return m&&m[1]===d.id?{e,video:m[2]+':'+m[3]+':'+m[4],season:+m[3],episode:+m[4]}:null;}).filter(Boolean).sort((a,b)=>a.season-b.season||a.episode-b.episode);}
+function plan(d){if(d.type==='movie')return {label:'Play Movie',video:d.video||d.id};const h=history[d.id];const eps=episodes(d);if(h){if(!h.done)return {label:'Resume',video:d.id+':'+h.season+':'+h.episode,time:h.time};const next=eps.find(e=>e.season>h.season||e.season===h.season&&e.episode>h.episode);return {label:'Play Next Episode',video:next?.video||d.id+':'+h.season+':'+(h.episode+1)};}return {label:'Play Episode',video:d.video||eps[0]?.video||d.id+':1:1'};}
+function cancel(){pending=null;document.documentElement.removeAttribute('data-bs-auto-loading');}
+function panelFor(){const r=rows();if(!r.length)return null;const first=r[0].e;let candidate=first.closest('[class*="streams-list"],[class*="streams-container"],[class*="stream-list"],[class*="streaming-options"],[data-testid="streams"]');if(candidate&&r.every(x=>candidate.contains(x.e)))return candidate;for(let e=first.parentElement;e&&e!==document.body;e=e.parentElement){const cs=getComputedStyle(e);if(r.every(x=>e.contains(x.e))&&/auto|scroll/.test(cs.overflowY)&&!e.contains(controls))return e;}return null;}
+function updatePanel(){const next=panelFor();if(next!==panel){panel?.removeAttribute('data-bs-source-panel');panel=next;}if(panel)panel.setAttribute('data-bs-source-panel',manualRoute===api.routes.current()?'open':'closed');}
+function selectNow(){if(!pending||pending.clicked)return;const r=rows();if(!r.length)return;const pick=choose(r);if(!pick)return;pending.clicked=true;const target=pick.e.matches('a,button,[role="button"]')?pick.e:pick.e.querySelector('a,button,[role="button"]')||pick.e;target.click();}
+function start(d,p){manualRoute=null;pending={id:d.id,video:p.video,started:Date.now(),time:p.time||0};updatePanel();if(d.video===p.video||(d.type==='movie'&&!d.video&&rows().length)){selectNow();return;}const ep=episodes(d).find(e=>e.video===p.video);if(ep)ep.e.click();else location.hash='#/detail/'+d.type+'/'+encodeURIComponent(d.id)+'/'+encodeURIComponent(p.video);}
+function mount(d){const trailer=[...document.querySelectorAll('button,a,[role="button"]')].find(e=>visible(e)&&!e.closest('[data-bs-autopick]')&&/^(watch\s+)?trailer$/i.test(text(e)||e.getAttribute('aria-label')||''));if(!trailer)return;if(!controls||!controls.isConnected||controls.nextElementSibling!==trailer){controls?.remove();controls=api.dom.create('span',{attrs:{'data-bs-autopick':''}});const play=api.ui.button('Play Movie',()=>{const current=detail();if(current)start(current,plan(current));});const manual=api.ui.button('Choose Source',()=>{cancel();manualRoute=api.routes.current();const current=detail();if(current&&!current.video){const p=plan(current);location.hash='#/detail/'+current.type+'/'+encodeURIComponent(current.id)+'/'+encodeURIComponent(p.video);manualRoute=location.hash;}updatePanel();});for(const [button,primary] of [[play,true],[manual,false]]){const cs=getComputedStyle(trailer);for(const prop of ['height','minHeight','borderRadius','paddingInlineStart','paddingInlineEnd','fontFamily','fontSize','fontWeight','lineHeight','letterSpacing','borderWidth','borderStyle','borderColor','color','backgroundColor'])button.style.setProperty(prop.replace(/[A-Z]/g,m=>'-'+m.toLowerCase()),cs[prop],'important');button.style.setProperty('box-sizing','border-box','important');button.style.setProperty('display','inline-flex','important');button.style.setProperty('align-items','center','important');button.style.setProperty('justify-content','center','important');if(primary){button.style.setProperty('background-color','var(--primary-accent-color,#7954d1)','important');button.style.setProperty('color','white','important');}button.addEventListener('mouseenter',()=>button.style.filter='brightness(1.15)');button.addEventListener('mouseleave',()=>button.style.filter='');}controls.append(play,manual);trailer.before(controls);}controls.firstElementChild.textContent=pending?'Finding source...':plan(d).label;controls.firstElementChild.disabled=!!pending;}
+api.addStyle('[data-bs-autopick]{display:inline-flex;gap:8px;align-items:center;margin-inline-end:8px}[data-bs-autopick] button{padding:0 24px;border:0;border-radius:999px;font:inherit;cursor:pointer;white-space:nowrap;transition:filter .15s ease}[data-bs-source-panel]{transition:transform 200ms ease,opacity 200ms ease!important}[data-bs-source-panel="closed"]{transform:translateX(110vw)!important;opacity:0!important;pointer-events:none!important}[data-bs-source-panel="open"]{transform:translateX(0)!important;opacity:1!important}');
+let resume=null;
+function tick(){const route=api.routes.current(),now=Date.now();if(/^#\/player\//.test(route)){if(pending){resume=pending.time?{time:pending.time,until:now+20000}:null;cancel();}if(resume){const s=api.player.state();if(now>resume.until)resume=null;else if(s&&s.duration>resume.time){if(s.time>=resume.time-5||api.player.seek(resume.time))resume=null;}}if(now-lastSave>3000){lastSave=now;save();}return;}const d=detail();if(!d){cancel();controls?.remove();return;}mount(d);updatePanel();if(!pending)return;if(d.id!==pending.id||now-pending.started>30000){cancel();api.ui.toast('Automatic source selection stopped. Choose a source manually.');return;}if(d.video!==pending.video&&!(d.type==='movie'&&!d.video))return;selectNow();}
+api.events.on(document,'click',e=>{if(e.isTrusted&&e.target instanceof Element&&e.target.closest(streamSel))cancel();},true);api.timers.interval(tick,100);api.onDispose(()=>{cancel();controls?.remove();panel?.removeAttribute('data-bs-source-panel');});tick();
+}})
+)},{"id":"plugin:skip-intro.plugin.js","kind":"plugin","name":"skip-intro.plugin.js","title":"Skip Intro","defaultEnabled":false,"error":"",factory:()=>(/*
+ * @name Skip Intro
+ * @description Automatically look up episode intros and recaps from IntroDB, TheIntroDB and IntroHater; native timestamps also supported.
+ * @version 2.2.0
+ * Requires BetterStremio 0.5.0+ (Plugin Toolkit 1.1).
+ *
+ * Providers: https://api.introdb.app/ (segments API)
+ *            https://theintrodb.org/docs (v4/media)
+ *            https://introhater.com/api.html (api/v1/segments)
+ * Read-only requests send only the public media ID, season/episode, and
+ * approximate video duration (TheIntroDB). No stream URL, account or token.
+ */
+({
+ settings:[
+  {key:'provider',label:'Timestamp API',type:'select',defaultValue:'introdb',options:[
+   {label:'IntroDB (api.introdb.app)',value:'introdb'},
+   {label:'Automatic (IntroDB → TheIntroDB → IntroHater)',value:'auto'},
+   {label:'TheIntroDB',value:'theintrodb'},
+   {label:'IntroHater',value:'introhater'},
+   {label:'Stremio metadata only (no internet lookup)',value:'native'}
+  ]},
+  {key:'apiBase',label:'Custom API base URL (optional)',description:'Blank uses the selected provider’s public API. IntroDB: https://api.introdb.app; TheIntroDB: https://api.theintrodb.org/v4; IntroHater: https://introhater.com/api/v1. Automatic mode overrides IntroDB only. Custom APIs must use the same response format and allow CORS.',type:'text',defaultValue:'',maxLength:300},
+  {key:'localProxy',label:'Use Stremio’s local proxy for IntroDB',description:'Recommended. The official IntroDB API does not permit browser requests from Stremio’s origin. Uses Stremio’s existing /proxy route only for the public IntroDB /segments endpoint; no server modifications.',type:'toggle',defaultValue:true},
+  {key:'minConfidence',label:'IntroDB minimum confidence for auto-skip (%)',description:'Lower-confidence results offer a manual skip button instead.',type:'number',min:0,max:100,step:5,defaultValue:70},
+  {key:'autoSkip',label:'Automatically skip detected intros',description:'Manual Skip Intro is available as soon as timestamps load; automatic skipping waits for the detected timestamp.',type:'toggle',defaultValue:false},
+  {key:'skipRecaps',label:'Detect and skip recaps too',type:'toggle',defaultValue:false},
+  {key:'preferNative',label:'Prefer Stremio’s own intro timestamps',description:'When off, try your chosen API first and use valid native timestamps if lookup fails or has no match.',type:'toggle',defaultValue:false},
+  {key:'communityAuto',label:'Auto-skip unverified IntroHater results',description:'Off by default. Unverified results can still show a manual skip button if they have positive votes.',type:'toggle',defaultValue:false}
+ ],
+ start(api){
+  if(!api.player?.state||!api.player?.seek)throw Error('Skip Intro requires BetterStremio v0.5.0 / Toolkit 1.1.');
+  const el=(tag,text,attrs={})=>api.dom.create(tag,{text,attrs});
+  const host=el('div','',{'data-bs-skip-intro':'',hidden:''});
+  const skip=el('button','Skip Intro',{type:'button','aria-label':'Skip Intro'});
+  host.append(skip);api.dom.mount(document.body,host);
+  api.addStyle(`
+   [data-bs-skip-intro]{position:fixed;right:24px;bottom:122px;z-index:2147482100;color:#f8f7ff;font:600 14px system-ui;pointer-events:none}
+   [data-bs-skip-intro][hidden]{display:none!important}
+   [data-bs-skip-intro] button{pointer-events:auto;appearance:none;border:1px solid #9c82e3;background:#593c99;color:#fff;border-radius:10px;padding:12px 20px;cursor:pointer;font:inherit;box-shadow:0 5px 18px #0007;transition:background .18s}
+   [data-bs-skip-intro] button:hover{background:#7253b5}
+   [data-bs-skip-intro] button:focus-visible{outline:2px solid #dbccff;outline-offset:2px}
+   [data-bs-skip-intro][data-bs-state="shown"]{animation:bs-si-enter .22s cubic-bezier(.2,.7,.3,1) both}
+   [data-bs-skip-intro][data-bs-state="leaving"]{animation:bs-si-exit .18s ease-in both;pointer-events:none}
+   [data-bs-skip-intro][data-bs-state="leaving"] button{pointer-events:none}
+   @keyframes bs-si-enter{from{opacity:0;transform:translateX(14px) scale(.97)}to{opacity:1;transform:translateX(0) scale(1)}}
+   @keyframes bs-si-exit{from{opacity:1;transform:translateX(0) scale(1)}to{opacity:0;transform:translateX(18px) scale(.94)}}
+   @media(prefers-reduced-motion:reduce){[data-bs-skip-intro]{animation:none!important}[data-bs-skip-intro] button{transition:none}}
+  `);
+  const defaults={introdb:'https://api.introdb.app',theintrodb:'https://api.theintrodb.org/v4',introhater:'https://introhater.com/api/v1'};
+  const cache=new Map();
+  let alive=true,route='',requestKey='',controller=null,remote=null,sequence=0;
+  let used=new Set(),autoAttempts=new Set(),current=null,hideTimer=null;
+  const get=k=>api.settings.get(k);
+  const valid=(r,s)=>!!r&&Number.isFinite(r.from)&&Number.isFinite(r.to)&&r.from>=0&&r.to-r.from>=2&&r.to-r.from<=300&&r.from<1200&&r.to<s.duration-1;
+  function episodeIdentity(s){
+   if(!s?.titleKey)return null;
+   const m=/^(series|anime|tv|movie):(tt\d{7,10}|(?:tmdb|tvdb):[1-9]\d{0,9})$/i.exec(s.titleKey);
+   if(!m)return null;
+   const type=m[1].toLowerCase(),id=m[2].toLowerCase(),isMovie=type==='movie';
+   const ids=id.startsWith('tt')?{imdb_id:id}:id.startsWith('tmdb:')?{tmdb_id:id.slice(5)}:{tvdb_id:id.slice(5)};
+   if(isMovie)return {ids,isMovie,videoId:id,key:s.titleKey};
+   if(!s.episodeKey?.startsWith(s.titleKey+':'))return null;
+   let ep=s.episodeKey.slice(s.titleKey.length+1);
+   if(ep.startsWith(id+':'))ep=ep.slice(id.length+1);
+   const match=/^(\d{1,4}):(\d{1,5})$/.exec(ep);
+   if(!match)return null;
+   const season=Number(match[1]),episode=Number(match[2]);
+   if(episode<1||season<1)return null;
+   return {ids,isMovie:false,season,episode,videoId:id+':'+season+':'+episode,key:id+':'+season+':'+episode};
+  }
+  function hide(immediate=false){
+   skip.disabled=true;
+   if(host.hidden||immediate){hideTimer?.();hideTimer=null;host.hidden=true;delete host.dataset.bsState;return;}
+   if(host.dataset.bsState==='leaving')return;
+   host.dataset.bsState='leaving';
+   if(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches){host.hidden=true;delete host.dataset.bsState;return;}
+   hideTimer=api.timers.timeout(()=>{hideTimer=null;host.hidden=true;delete host.dataset.bsState;},190);
+  }
+  function show(label){
+   if(skip.textContent!==label){skip.textContent=label;skip.setAttribute('aria-label',label);}
+   if(!host.hidden&&host.dataset.bsState==='shown')return;
+   hideTimer?.();hideTimer=null;
+   host.hidden=false;skip.disabled=false;host.dataset.bsState='shown';
+  }
+  function resetLookup(){
+   sequence++;controller?.abort();controller=null;requestKey='';remote=null;
+  }
+  function resetRoute(){
+   resetLookup();used=new Set();autoAttempts=new Set();current=null;hide(true);
+  }
+  function sourceUrl(provider,override){
+   const base=new URL((override||defaults[provider]).trim());
+   const local=base.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(base.hostname);
+   if(base.protocol!=='https:'&&!local)throw Error('API base must use HTTPS or a local HTTP server');
+   if(base.username||base.password||base.search||base.hash)throw Error('API base must not contain credentials, queries, or fragments');
+   return base.href.replace(/\/+$/,'');
+  }
+  function normalizeUnique(list,kind,s){
+   const entries=list.filter(r=>valid(r,s));
+   const distinct=[];
+   for(const r of entries){if(!distinct.some(d=>Math.abs(r.from-d.from)<1&&Math.abs(r.to-d.to)<1))distinct.push(r);}
+   // Multiple conflicting timestamps for one marker are ambiguous. Never guess.
+   if(distinct.length!==1)return null;
+   return {...distinct[0],kind};
+  }
+  function parseIntroDB(data,id,s){
+   if(!data||typeof data!=='object'||Array.isArray(data)||data.imdb_id!==id.ids.imdb_id)return [];
+   if(id.isMovie){if(data.is_movie!==true)return [];}
+   else if(data.media_type!=='tv'||data.is_movie!==false||data.season!==id.season||data.episode!==id.episode)return [];
+   const result=[];
+   for(const kind of ['intro','recap']){
+    if(data['no_'+kind]===true)continue;
+    const x=data[kind];if(!x||typeof x!=='object')continue;
+    const from=Number.isFinite(x.start_sec)?x.start_sec:Number.isFinite(x.start_ms)?x.start_ms/1000:NaN;
+    const to=Number.isFinite(x.end_sec)?x.end_sec:Number.isFinite(x.end_ms)?x.end_ms/1000:NaN;
+    if(Number.isFinite(x.start_sec)&&Number.isFinite(x.start_ms)&&Math.abs(x.start_sec-x.start_ms/1000)>0.1)continue;
+    if(Number.isFinite(x.end_sec)&&Number.isFinite(x.end_ms)&&Math.abs(x.end_sec-x.end_ms/1000)>0.1)continue;
+    const confidence=Number.isFinite(x.confidence)&&x.confidence>=0&&x.confidence<=1?x.confidence:null;
+    const r={from,to,kind,source:'IntroDB',confidence,auto:confidence!==null&&confidence*100>=get('minConfidence')};
+    if(valid(r,s))result.push(r);
+   }
+   return result;
+  }
+  function parseTheIntroDB(data,id,s){
+   if(!data||typeof data!=='object'||Array.isArray(data))return [];
+   if(id.isMovie){if(data.type!=='movie')return [];}
+   else if(data.type!=='tv'||data.season!==id.season||data.episode!==id.episode)return [];
+   const result=[];
+   for(const kind of ['intro','recap']){
+    if(!Array.isArray(data[kind]))continue;
+    const parsed=data[kind].filter(x=>Number.isFinite(x?.start_ms)&&Number.isFinite(x?.end_ms)).map(x=>({from:x.start_ms/1000,to:x.end_ms/1000,source:'TheIntroDB',auto:true}));
+    const range=normalizeUnique(parsed,kind,s);if(range)result.push(range);
+   }
+   return result;
+  }
+  function parseIntroHater(data,id,s){
+   if(!Array.isArray(data))return [];
+   const result=[];
+   for(const kind of ['intro','recap']){
+    const matches=data.filter(x=>x&&typeof x.label==='string'&&x.label.trim().toLowerCase()===kind&&x.videoId===id.videoId&&Number.isFinite(x.start)&&Number.isFinite(x.end)&&valid({from:x.start,to:x.end},s)&&!(Number(x.reportCount)>0));
+    const verified=matches.filter(x=>x.verified===true);
+    const eligible=verified.length?verified:matches.filter(x=>Number.isFinite(x.votes)&&x.votes>0&&!x.seriesSkip);
+    const range=normalizeUnique(eligible.map(x=>({from:x.start,to:x.end,source:'IntroHater',auto:x.verified===true,verified:x.verified===true})),kind,s);
+    if(range)result.push(range);
+   }
+   return result;
+  }
+  async function fetchProvider(provider,id,s,override,signal){
+   const base=sourceUrl(provider,override);
+   const url=provider==='introdb'?new URL(base+'/segments'):provider==='theintrodb'?new URL(base+'/media'):new URL(base+'/segments/'+encodeURIComponent(id.videoId));
+   if(provider==='introdb'){
+    if(!id.ids.imdb_id)return [];
+    url.searchParams.set('imdb_id',id.ids.imdb_id);
+    if(id.isMovie)url.searchParams.set('is_movie','true');
+    else{url.searchParams.set('season',String(id.season));url.searchParams.set('episode',String(id.episode));}
+   }else if(provider==='theintrodb'){
+    for(const [k,v] of Object.entries(id.ids))url.searchParams.set(k,v);
+    if(!id.isMovie){url.searchParams.set('season',String(id.season));url.searchParams.set('episode',String(id.episode));}
+    url.searchParams.set('duration_ms',String(Math.round(s.duration*1000)));
+   }else if(!id.ids.imdb_id)return [];
+   // Use the existing official Stremio server's proxy only for this fixed,
+   // public API. Custom URLs always use normal browser CORS, not native proxy.
+   const throughLocal=provider==='introdb'&&get('localProxy')&&url.origin==='https://api.introdb.app'&&url.pathname==='/segments'&&location.origin==='http://127.0.0.1:11470';
+   const requestUrl=throughLocal?location.origin+'/proxy/d='+encodeURIComponent(url.origin)+url.pathname+url.search:url.href;
+   const abort=new AbortController();
+   const cancel=()=>abort.abort();signal.addEventListener('abort',cancel,{once:true});
+   if(signal.aborted)abort.abort();
+   const timeout=setTimeout(cancel,8000);
+   try{
+    const response=await fetch(requestUrl,{method:'GET',mode:'cors',credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',signal:abort.signal,headers:{Accept:'application/json'}});
+    if(response.status===404)return [];
+    if(!response.ok)throw Error('HTTP '+response.status);
+    const length=Number(response.headers.get('content-length'));
+    if(length>262144)throw Error('API response too large');
+    const text=await response.text();if(text.length>262144)throw Error('API response too large');
+    const data=JSON.parse(text);
+    return provider==='introdb'?parseIntroDB(data,id,s):provider==='theintrodb'?parseTheIntroDB(data,id,s):parseIntroHater(data,id,s);
+   }finally{clearTimeout(timeout);signal.removeEventListener('abort',cancel);}
+  }
+  async function lookup(id,s,key){
+   const provider=get('provider'),custom=get('apiBase').trim();
+   const stored=cache.get(key);
+   if(stored&&stored.until>Date.now()){remote=stored.segments;return;}
+   const token=++sequence,work=new AbortController();controller=work;
+   const providers=provider==='auto'?(id.ids.imdb_id?['introdb','theintrodb','introhater']:['theintrodb']):[provider];
+   let found=[],failures=[];
+   try{
+    for(const [index,name] of providers.entries()){
+     if(work.signal.aborted)return;
+     try{
+      const results=await fetchProvider(name,id,s,index===0&&(provider!=='auto'||name==='introdb')?custom:'',work.signal);
+      if(work.signal.aborted)return;
+      for(const r of results)if(!found.some(x=>x.kind===r.kind))found.push(r);
+      if(found.some(x=>x.kind==='intro')&&(!get('skipRecaps')||found.some(x=>x.kind==='recap')))break;
+     }catch(e){
+      if(work.signal.aborted)return;
+      const safe=e.name==='AbortError'?'request timed out':e instanceof TypeError?'network/CORS blocked':String(e.message||e).slice(0,100);
+      failures.push((name==='introdb'?'IntroDB':name==='theintrodb'?'TheIntroDB':'IntroHater')+': '+safe);
+     }
+    }
+    if(!alive||token!==sequence||work.signal.aborted)return;
+    remote=found;
+    if(failures.length)api.log('Skip Intro lookup:',failures.join('; '));
+    cache.set(key,{segments:found,until:Date.now()+(failures.length?60000:1800000)});
+    if(cache.size>80)cache.delete(cache.keys().next().value);
+   }finally{if(controller===work)controller=null;}
+  }
+  function available(s){
+   let markers=(remote||[]).filter(r=>valid(r,s));
+   const native=s.intro&&{...s.intro,kind:'intro',source:'Stremio',auto:true};
+   if(valid(native,s)&&(get('preferNative')||(!controller&&!markers.some(r=>r.kind==='intro'))))markers=[native,...markers.filter(r=>r.kind!=='intro')];
+   return markers.filter(r=>r.kind==='intro'||get('skipRecaps')).sort((a,b)=>a.from-b.from);
+  }
+  const markerKey=r=>r.kind;
+  function manualMarker(s){
+   const markers=available(s).filter(r=>s.time<r.to-0.5&&!used.has(markerKey(r)));
+   return markers.find(r=>r.kind==='intro')||markers.find(r=>s.time>=r.from)||null;
+  }
+  function jump(s,r,automatic){
+   if(!r||!valid(r,s)||((automatic||r.kind!=='intro')&&s.time<r.from)||s.time>=r.to-0.5)return false;
+   const key=markerKey(r);
+   if(used.has(key)||(automatic&&autoAttempts.has(key)))return false;
+   if(automatic)autoAttempts.add(key);
+   // The player may take time to acknowledge the seek. Remember the clicked
+   // segment immediately so periodic state updates cannot reveal it again.
+   if(!api.player.seek(r.to))return false;
+   used.add(key);current=null;hide();return true;
+  }
+  function tick(){
+   if(!alive)return;
+   const newRoute=api.routes.current();
+   if(newRoute!==route){route=newRoute;resetRoute();}
+   if(!/^#\/player(?:\/|\?|$)/.test(route)){hide(true);return;}
+   const s=api.player.state();
+   if(!s){hide(true);return;}
+   const nativeValid=valid(s.intro,s),provider=get('provider'),id=episodeIdentity(s);
+   const wantsAPI=provider!=='native'&&(!nativeValid||!get('preferNative')||get('skipRecaps'));
+   if(wantsAPI&&id){
+    const key=[provider,get('apiBase').trim(),get('localProxy'),id.key,Math.round(s.duration/5),get('skipRecaps')].join('|');
+    if(requestKey!==key){resetLookup();requestKey=key;void lookup(id,s,key);}
+   }
+   const active=available(s).find(r=>s.time>=r.from&&s.time<r.to-0.5&&!used.has(markerKey(r)));
+   current=active||null;
+   const permitted=current&&(current.source==='IntroDB'?current.confidence!==null&&current.confidence*100>=get('minConfidence'):current.auto||(current.source==='IntroHater'&&get('communityAuto')));
+   if(get('autoSkip')&&permitted&&!s.buffering&&s.paused===false&&!autoAttempts.has(markerKey(current))){
+    if(jump(s,current,true))return;
+   }
+   current=manualMarker(s);
+   if(!current){hide();return;}
+   show(current.kind==='intro'?'Skip Intro':'Skip Recap');
+  }
+  api.events.on(skip,'click',()=>{
+   if(skip.disabled)return;
+   const s=api.player.state();if(!s||api.routes.current()!==route)return;
+   const r=manualMarker(s);
+   if(r)jump(s,r,false);
+  });
+  for(const key of ['provider','apiBase','preferNative','skipRecaps','localProxy'])api.settings.onChange(key,()=>{resetLookup();tick();});
+  for(const key of ['autoSkip','communityAuto','minConfidence'])api.settings.onChange(key,tick);
+  api.routes.onChange(tick);api.timers.interval(tick,400);
+  api.onDispose(()=>{alive=false;hideTimer?.();resetLookup();cache.clear();});
+  tick();
+ }
+})
+)},{"id":"plugin:watch-party.plugin.js","kind":"plugin","name":"watch-party.plugin.js","title":"Watch Party","defaultEnabled":false,"error":"",factory:()=>(/*
+ * @name Watch Party
+ * @version 1.2.0
+ * @description Private rooms, synchronized playback, chat and invitations using your own relay.
+ */
+(() => {
+  'use strict';
+  const COMPOSER_IDLE_MS = 5000;
+  const ROOT = '[class^="player-container"],[class*=" player-container"]';
+  const BAR = '[class^="control-bar-container"],[class*=" control-bar-container"]';
+  // Use the native action row (next to casting/speed/PiP), not the seek timeline.
+  function actionRow(bar) {
+    if (!bar?.querySelectorAll) return null;
+    const candidates=[...bar.querySelectorAll('button,[role="button"],[class*="button-container"],[class*="button-wrapper"]')];
+    const signature=node=>[node.getAttribute('aria-label'),node.getAttribute('title'),node.getAttribute('class'),node.getAttribute('data-testid')].join(' ');
+    const anchor=candidates.reverse().find(node=>node.id!=='bs-wp-launch'&&/cast|playback.?speed|picture.?in.?picture|fullscreen|full.?screen/i.test(signature(node)));
+    if(anchor){
+      for(let n=anchor.parentElement;n&&n!==bar;n=n.parentElement){
+        if(n.children.length>=2 && [...n.children].filter(child=>child!==anchor&&child.id!=='bs-wp-launch').some(child=>
+          child.tagName==='BUTTON'||child.getAttribute('role')==='button'||/button|control/i.test(signature(child))||child.querySelector?.('button,[role="button"],[class*="button-container"]')))return n;
+      }
+      if(anchor.parentElement===bar)return bar;
+    }
+    // CSS-module class prefixes vary across renderer versions.
+    for(const selector of ['[class*="right-buttons"],[class*="buttons-right"],[class*="right-controls"],[class*="controls-right"],[class*="right-container"]','[class*="buttons-container"],[class*="controls-container"]']){
+      const row=bar.querySelector(selector);
+      if(row&&row.tagName!=='BUTTON'&&row.getAttribute('role')!=='button')return row;
+    }
+    // Generic renderer fallback: a horizontal group with multiple sibling buttons,
+    // favoring the last group so the icon stays with the right-side actions.
+    for(const control of candidates){
+      const parent=control.parentElement;
+      if(parent&&parent!==bar&&[...parent.children].filter(c=>c.tagName==='BUTTON'||c.getAttribute('role')==='button'||/button-container/.test(signature(c))).length>=2)return parent;
+    }
+    return null;
+  }
+  const validTitle = /^(movie|series|anime|tv):[A-Za-z0-9_:.-]{1,200}$/;
+  const safeId = /^[A-Za-z0-9_:.-]{1,200}$/;
+  const code = value => String(value || '').trim().toUpperCase().replace(/[\s-]/g, '');
+  const validCode = value => /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{12}$/.test(value);
+  const displayCode = value => value.match(/.{1,4}/g)?.join('-') || '';
+  const clock = () => performance.now();
+  const stateFromPlayer = p => {
+    if (!p || !validTitle.test(p.titleKey || '') || typeof p.paused !== 'boolean' ||
+        !Number.isFinite(p.duration) || p.duration <= 0 || p.duration > 86400 ||
+        !Number.isFinite(p.time) || p.time < 0 || p.time > p.duration + .5) return null;
+    const title = p.titleKey;
+    const episode = title.startsWith('movie:') ? title : p.episodeKey;
+    if (typeof episode !== 'string' || (episode !== title &&
+        (!episode.startsWith(title + ':') || !safeId.test(episode.slice(title.length + 1)))) ||
+        (!title.startsWith('movie:') && episode === title)) return null;
+    const rate = Number.isFinite(p.rate) && p.rate >= .1 && p.rate <= 4 ? p.rate : 1;
+    return {title, episode, position: Math.min(p.time,p.duration), duration:p.duration,
+      paused:p.paused, buffering: p.buffering === true, rate};
+  };
+  const sameMedia = (a,b) => !!a && !!b && a.title === b.title && a.episode === b.episode;
+  const sameCut = (a,b) => sameMedia(a,b) && Math.abs(a.duration-b.duration) <= Math.max(4, Math.min(a.duration,b.duration)*.005);
+  const targetTime = (s, elapsed) => Math.max(0, Math.min(s.duration,
+    s.position + (s.paused || s.buffering ? 0 : Math.max(0,elapsed)/1000*s.rate)));
+  const detailLink = state => {
+    if (!state || !validTitle.test(state.title)) return null;
+    const i=state.title.indexOf(':'), type=state.title.slice(0,i), title=state.title.slice(i+1);
+    if (!safeId.test(title)) return null;
+    if (typeof state.episode !== 'string' || (type==='movie' ? state.episode!==state.title : !state.episode.startsWith(state.title+':'))) return null;
+    const episode = state.episode === state.title ? title : state.episode.slice(state.title.length+1);
+    if (!safeId.test(episode || '')) return null;
+    return '#/detail/'+type+'/'+encodeURIComponent(title)+'/'+encodeURIComponent(episode);
+  };
+  function endpoint(value) {
+    let u;
+    try { u = new URL(value.trim()); } catch { throw Error('Enter a valid relay URL.'); }
+    if (u.username || u.password || u.search || u.hash) throw Error('Use a relay URL without credentials or query parameters.');
+    if (u.protocol === 'https:') u.protocol = 'wss:';
+    if (u.protocol === 'http:') u.protocol = 'ws:';
+    if (u.protocol !== 'wss:' && !(u.protocol==='ws:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname)))
+      throw Error('Use a secure https:// or wss:// relay (ws:// is allowed on localhost).');
+    if (u.pathname === '/' || u.pathname === '') u.pathname='/ws';
+    return u.href;
+  }
+  // Toolkit 1.2 lacks resume. Resolve the current React controls or the real HTML video.
+  // Never click an arbitrary element or toggle blindly. Return false on unsupported players.
+  async function resumePlayer(api, stillCurrent) {
+    if (!stillCurrent() || !/^#\/player(?:\/|\?|$)/.test(api.routes.current())) return false;
+    if (typeof api.player.play === 'function') {
+      try { return (await api.player.play()) !== false; } catch { return false; }
+    }
+    const root=api.dom.query(ROOT);
+    if (!root) return false;
+    const state=api.player.state();
+    if (!state || state.paused !== true) return !!state && state.paused===false;
+    if (state.backend === 'html') {
+      const video=root.querySelector('video');
+      if (video && stillCurrent()) try { await video.play(); return true; } catch { return false; }
+    }
+    const bar=root.querySelector(BAR);
+    if (bar) {
+      const key=Object.keys(bar).find(k=>k.startsWith('__reactFiber$'));
+      let fiber=key?bar[key]:null;
+      if (fiber) {
+        let top=fiber;
+        for (let n=0;top.return && n<100;n++) top=top.return;
+        if (top.stateNode?.current && top.stateNode.current!==top) fiber=fiber.alternate||null;
+        for (let n=0;fiber && n<25;n++,fiber=fiber.return) {
+          const p=fiber.memoizedProps;
+          if (!p || typeof p.onSeekRequested!=='function' || typeof p.onPauseRequested!=='function' ||
+              !Number.isFinite(p.duration) || p.duration<=0 || p.paused!==true) continue;
+          if (typeof p.onPlayRequested==='function' && stillCurrent()) {
+            try { p.onPlayRequested(); return true; } catch { return false; }
+          }
+          break;
+        }
+      }
+    }
+    // Some Stremio builds expose an explicitly named Play control instead.
+    const buttons = root.querySelectorAll('button[aria-label], [role="button"][aria-label],button[title],[role="button"][title]');
+    for (const b of buttons) {
+      const label=(b.getAttribute('aria-label') || b.getAttribute('title') || '').trim();
+      if (/^(play|resume|play video)$/i.test(label) && !b.disabled &&
+          b.getAttribute('aria-disabled')!=='true' && b.getClientRects().length && stillCurrent()) {
+        try { b.click(); return true; } catch { return false; }
+      }
+    }
+    return false;
+  }
+
+  const CSS = `
+    #bs-wp{position:fixed;top:62px;right:14px;z-index:2147483000;font:500 13px/1.45 system-ui,sans-serif;color:#f4f1ff;pointer-events:none;text-align:left;color-scheme:dark;max-width:calc(100vw - 28px)}
+    #bs-wp[data-player="yes"]{top:auto;bottom:90px;right:18px;display:flex;flex-direction:row-reverse;align-items:flex-end;gap:18px;max-width:calc(100vw - 36px)}
+    #bs-wp-launch[hidden],#bs-wp[hidden]{display:none!important}
+    #bs-wp,#bs-wp *{box-sizing:border-box}
+    #bs-wp [hidden]{display:none!important}
+    #bs-wp button,#bs-wp input{font:inherit;letter-spacing:normal;min-width:0}
+    #bs-wp button{cursor:pointer;color:#f4f1ff;background:#302b40;border:1px solid #514966;border-radius:8px;padding:8px 12px;white-space:nowrap;transition:background .15s,border-color .15s,transform .15s}
+    #bs-wp button:hover:not(:disabled){background:#403756;border-color:#8b73cb}
+    #bs-wp button:active:not(:disabled){transform:scale(.97)}
+    #bs-wp button:disabled{opacity:.45;cursor:not-allowed}
+    #bs-wp button:focus-visible,#bs-wp input:focus-visible{outline:2px solid #b39bff;outline-offset:2px}
+    #bs-wp-launch.wp-launch{pointer-events:auto;display:flex;gap:8px;align-items:center;margin-left:auto;border-radius:999px;background:#211d30;box-shadow:0 3px 15px #0005;padding:9px 14px}
+    #bs-wp-launch{font:500 13px/1.45 system-ui,sans-serif;color:#f4f1ff;cursor:pointer;border:1px solid #514966;box-sizing:border-box}
+    #bs-wp-launch.wp-native{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;align-self:center;width:52px;height:48px;padding:0;margin:0;background:transparent!important;border:0!important;border-radius:0;box-shadow:none!important;color:rgba(255,255,255,.9);pointer-events:auto;cursor:pointer;outline-offset:-4px;vertical-align:middle}
+    #bs-wp-launch.wp-native:hover,#bs-wp-launch.wp-native[aria-expanded="true"]{color:white;background:#ffffff16!important;border-radius:7px}
+    #bs-wp-launch.wp-native .wp-launch-label,#bs-wp-launch:not(.wp-native) svg{display:none}
+    #bs-wp-launch.wp-native .wp-dot{display:none}
+    #bs-wp-launch.wp-native .wp-dot[data-online="yes"]{display:block;position:absolute;right:7px;top:8px;width:6px;height:6px}
+    #bs-wp[data-player="yes"] #bs-wp-launch:not(.wp-native){position:fixed;top:62px;right:14px}
+    #bs-wp-launch .wp-dot{width:8px;height:8px;background:#9382ba;border-radius:50%;display:inline-block;flex:none}
+    #bs-wp-launch .wp-dot[data-online="yes"]{background:#67d7ad;box-shadow:0 0 8px #67d7ad66}
+    #bs-wp .wp-panel{pointer-events:auto;margin-top:8px;width:344px;max-width:calc(100vw - 28px);max-height:calc(100vh - 118px);overflow:auto;scrollbar-width:thin;background:#201c2b;border:1px solid #514765;border-radius:14px;box-shadow:0 15px 48px #0009;padding:15px;animation:bs-wp-in .14s ease-out}
+    @keyframes bs-wp-in{from{opacity:0;transform:translateY(-5px)}to{opacity:1;transform:translateY(0)}}
+    #bs-wp .wp-head,#bs-wp .wp-row{display:flex;align-items:center;gap:8px}
+    #bs-wp .wp-head{justify-content:space-between;margin-bottom:12px}
+    #bs-wp .wp-title{font-size:17px;font-weight:700;line-height:1.2;color:#fff}
+    #bs-wp .wp-close{padding:3px 10px;font-size:18px;background:transparent;border-color:transparent;line-height:1.3}
+    #bs-wp .wp-stack{display:flex;flex-direction:column;gap:10px}
+    #bs-wp .wp-muted{font-size:12px;color:#bcb3d0;overflow-wrap:anywhere}
+    #bs-wp .wp-label{display:flex;flex-direction:column;gap:4px;color:#cdc4e2;font-size:12px}
+    #bs-wp input{width:100%;background:#15121f;color:#fff;padding:9px 10px;border:1px solid #504761;border-radius:8px;outline:none}
+    #bs-wp input::placeholder{color:#968ba9}
+    #bs-wp .wp-primary{background:#7958d4;border-color:#9678eb;color:#fff;font-weight:650}
+    #bs-wp .wp-primary:hover:not(:disabled){background:#8969e2}
+    #bs-wp .wp-wide{flex:1}
+    #bs-wp .wp-error{color:#ffb2bb;background:#3c2230;border-radius:8px;padding:8px 10px;overflow-wrap:anywhere}
+    #bs-wp .wp-code{font:700 15px/1.3 ui-monospace,Consolas,monospace;letter-spacing:1px;user-select:text;color:#fff;overflow-wrap:anywhere}
+    #bs-wp .wp-status{background:#15121f;border:1px solid #40364f;border-radius:9px;padding:10px;color:#d8d0e9;overflow-wrap:anywhere}
+    #bs-wp .wp-sub{font-size:12px;font-weight:700;color:#cec5df;margin-bottom:5px}
+    #bs-wp .wp-members{display:flex;flex-wrap:wrap;gap:6px;max-height:72px;overflow:auto}
+    #bs-wp .wp-member{border:1px solid #514761;background:#292337;border-radius:999px;padding:3px 8px;font-size:11px;color:#ddd6ea;max-width:100%;overflow-wrap:anywhere}
+    #bs-wp .wp-member[data-offline="yes"]{opacity:.5}
+    #bs-wp .wp-chat{height:152px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:3px 0;background:transparent;border-radius:0;border:0;scrollbar-width:thin}
+    #bs-wp .wp-message{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:#e9e2f5}
+    #bs-wp .wp-message b{color:#c0a7ff;font-weight:750}
+    #bs-wp .wp-overlay{position:fixed;right:18px;bottom:90px;width:310px;max-width:calc(100vw - 36px);min-width:0;pointer-events:none;z-index:0;background:transparent!important;border:0!important;box-shadow:none!important;text-shadow:0 1px 3px #000,0 0 7px #000}
+    #bs-wp .wp-overlay .wp-chat-title{display:none}
+    #bs-wp .wp-overlay .wp-overlay-controls{display:flex;justify-content:flex-end;align-items:center;gap:2px;margin-bottom:4px;pointer-events:none}
+    #bs-wp .wp-overlay .wp-overlay-controls button{display:inline-flex;align-items:center;justify-content:center;width:30px;height:28px;font-size:18px;line-height:1;padding:0;pointer-events:auto;opacity:.72;text-shadow:0 1px 3px #000,0 0 6px #000}
+    #bs-wp .wp-overlay .wp-collapse{position:relative}
+    #bs-wp .wp-overlay .wp-collapse[data-unread="yes"]::after{content:"";position:absolute;top:3px;right:3px;width:6px;height:6px;background:#b69aff;border-radius:50%;box-shadow:0 0 4px #000}
+    #bs-wp .wp-overlay .wp-overlay-controls button:hover,#bs-wp .wp-overlay .wp-overlay-controls button:focus-visible{opacity:1}
+    #bs-wp .wp-overlay .wp-drag{cursor:grab!important;touch-action:none;user-select:none}
+    #bs-wp .wp-overlay[data-dragging="yes"] .wp-drag{cursor:grabbing!important}
+    #bs-wp .wp-overlay:not([data-custom-position="yes"]){bottom:min(90px,12vh)}
+    #bs-wp[data-room-open="yes"] .wp-overlay:not([data-custom-position="yes"]){right:min(380px,calc(100vw - 330px))}
+    #bs-wp .wp-overlay[data-collapsed="yes"] .wp-overlay-controls{margin-bottom:0}
+    #bs-wp .wp-panel{position:relative;z-index:2}
+    @media(max-width:700px){#bs-wp[data-room-open="yes"] .wp-overlay:not([data-custom-position="yes"]){right:18px}}
+    #bs-wp .wp-overlay .wp-chat{height:auto;max-height:min(34vh,330px);min-height:0;background:transparent!important;border:0!important;border-radius:0;padding:0 2px;gap:5px;scrollbar-width:thin;scrollbar-color:#ffffff55 transparent;pointer-events:auto}
+    #bs-wp .wp-overlay .wp-message{font-size:14px;line-height:1.42;color:#fff;flex:none;text-shadow:0 1px 2px #000,0 0 5px #000,0 0 10px #000}
+    #bs-wp .wp-overlay .wp-empty{display:none}
+    #bs-wp .wp-overlay .wp-chat-row{pointer-events:auto;gap:6px;opacity:1;visibility:visible;transition:opacity .25s ease,visibility .25s ease}
+    #bs-wp .wp-overlay .wp-chat-row[data-idle="yes"]{opacity:0;visibility:hidden;pointer-events:none}
+    #bs-wp .wp-overlay input{background:transparent!important;border:0;border-bottom:1px solid #ffffff60;border-radius:0;padding:8px 4px;color:#fff;text-shadow:0 1px 3px #000,0 0 5px #000}
+    #bs-wp .wp-overlay input::placeholder{color:#ffffffb3;text-shadow:0 1px 3px #000,0 0 5px #000}
+    #bs-wp .wp-overlay button{background:transparent;border:0;padding:6px;color:#fff;text-shadow:0 1px 3px #000,0 0 5px #000}
+    #bs-wp .wp-overlay button:hover:not(:disabled){background:#ffffff20;border:0}
+    #bs-wp[data-player="yes"] .wp-panel{margin-top:0;flex:none;max-height:calc(100vh - 118px)}
+    @media(max-width:700px){#bs-wp[data-player="yes"]{flex-direction:column;gap:10px;align-items:flex-end}#bs-wp[data-player="yes"] .wp-panel{max-height:48vh}#bs-wp .wp-overlay{flex:none}#bs-wp .wp-overlay .wp-chat{max-height:22vh}}
+    /* Dedicated TV layout: independent dialog and transparent chat. */
+    .bs-native-player #bs-wp,.bs-native-player #bs-wp[data-player="yes"]{
+      position:fixed;top:0;right:0;bottom:0;left:0;display:block;max-width:none;pointer-events:none;
+      font-size:14px;line-height:1.4
+    }
+    .bs-native-player #bs-wp[data-player="yes"] .wp-panel{
+      position:absolute;top:50%;right:5%;bottom:auto;left:auto;
+      transform:translateY(-50%);display:block;box-sizing:border-box;
+      width:420px;max-width:90vw;max-height:88vh;margin:0;padding:20px;
+      overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;
+      border:1px solid #695781;border-radius:15px;animation:none;
+    }
+    .bs-native-player #bs-wp .wp-head{margin:0 0 14px;gap:12px}
+    .bs-native-player #bs-wp .wp-title{font-size:20px}
+    .bs-native-player #bs-wp .wp-stack{width:100%;gap:0;min-width:0}
+    .bs-native-player #bs-wp .wp-stack > :not([hidden]) + :not([hidden]){margin-top:11px}
+    .bs-native-player #bs-wp .wp-label{display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:5px;font-size:13px}
+    .bs-native-player #bs-wp .wp-panel input:not([type=checkbox]){width:100%;min-width:0;padding:10px 12px;font-size:15px}
+    .bs-native-player #bs-wp .wp-panel button{min-height:38px;font-size:14px;padding:9px 13px;white-space:normal}
+    .bs-native-player #bs-wp .wp-panel .wp-close{min-width:38px;font-size:21px;line-height:1}
+    .bs-native-player #bs-wp .wp-row{min-width:0;gap:10px}
+    .bs-native-player #bs-wp .wp-join-row{display:flex;flex-direction:column;align-items:stretch}
+    .bs-native-player #bs-wp .wp-muted{font-size:12px;line-height:1.35}
+    .bs-native-player #bs-wp .wp-panel .wp-error{margin:0 0 12px;line-height:1.4}
+    .bs-native-player #bs-wp button:focus,.bs-native-player #bs-wp input:focus{outline:3px solid #cbb5ff;outline-offset:2px}
+    .bs-native-player #bs-wp .wp-overlay{width:340px;max-width:45vw;right:4%;bottom:12%;background:transparent!important}
+    .bs-native-player #bs-wp[data-room-open="yes"] .wp-overlay{display:none!important}
+    .bs-native-player #bs-wp .wp-overlay .wp-chat{max-height:32vh}
+    .bs-native-player #bs-wp .wp-overlay .wp-overlay-controls button{width:38px;height:34px}
+    .bs-native-player #bs-wp .wp-overlay .wp-drag[data-tv-moving="yes"]{background:#6950a8!important;outline:3px solid #fff}
+    @media(max-height:480px){.bs-native-player #bs-wp[data-player="yes"] .wp-panel{padding:14px}.bs-native-player #bs-wp .wp-stack > :not([hidden]) + :not([hidden]){margin-top:8px}}
+    #bs-wp .wp-danger{color:#ffb3c2;background:#362331}
+    #bs-wp .wp-row input{flex:1}
+    #bs-wp .wp-follow{display:flex;align-items:center;gap:7px;color:#dbd0ef;cursor:pointer}
+    #bs-wp .wp-follow input{width:16px;height:16px;accent-color:#9573f7;margin:0}
+    @media(prefers-reduced-motion:reduce){#bs-wp button,#bs-wp .wp-panel,#bs-wp .wp-chat-row{animation:none;transition:none}}
+  `;
+  return {
+    settings: [
+      {key:'server',type:'text',label:'Watch Party relay URL',description:'Your hosted HTTPS relay, or http://127.0.0.1:8765 for a local test.',defaultValue:'',maxLength:300},
+      {key:'name',type:'text',label:'Display name',defaultValue:'Guest',maxLength:32}
+    ],
+    start(api) {
+      if (!api.player?.state || !api.player.seek || !api.player.pause) throw Error('Watch Party requires BetterStremio 0.5.0 or newer.');
+      let alive=true, socket=null, session=null, intent=null, retryAt=0, retryCount=0, lostAt=0, handshakeAt=0, lastPacketAt=0;
+      let connected=false, opened=false, chatVisible=true, inPlayer=false, following=true, members=[], messages=[], remote=null, revision=-1, hostOnline=false;
+      let chatCollapsed=false, composerActive=true, lastChatActivity=clock(), drag=null;
+      let savedPosition=api.storage?.get('chatPosition',null);
+      if(!savedPosition||!Number.isFinite(savedPosition.x)||!Number.isFinite(savedPosition.y))savedPosition=null;
+      let lastHost=null, lastHostAt=-Infinity, lastPing=-Infinity, rtt=0, lastSeek=-Infinity, lastToggle=-Infinity;
+      let playPending=false, playFailed=false, notice='', statusText='', lastMedia=null, mediaChangedAt=0;
+      const el=(tag,cls,text,attrs)=>api.dom.create(tag,{className:cls||undefined,text,attrs});
+      const btn=(text,cls,handler)=>{const b=el('button',cls,text,{type:'button'});api.events.on(b,'click',handler);return b;};
+      const input=(placeholder,maxLength,value='')=>{const i=el('input','',undefined,{type:'text',placeholder,maxlength:maxLength});i.value=value;return i;};
+      const label=(text,node)=>{const l=el('label','wp-label',text);l.append(node);return l;};
+      const show=(node,visible)=>{node.hidden=!visible;};
+      const root=el('div','',undefined,{id:'bs-wp'});
+      const dot=el('span','wp-dot');
+      const launchText=el('span','wp-launch-label','Watch Party');
+      const launch=btn('','wp-launch',e=>{e.stopPropagation();setOpen(!opened);});
+      launch.setAttribute('id','bs-wp-launch');
+      launch.setAttribute('aria-label','Watch Party');launch.setAttribute('title','Watch Party');
+      const ns='http://www.w3.org/2000/svg';
+      const icon=document.createElementNS(ns,'svg');
+      for(const [k,v] of Object.entries({width:28,height:28,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':'1.8','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'}))icon.setAttribute(k,v);
+      for(const d of ['M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2','M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z','M22 21v-2a4 4 0 0 0-3-3.87','M16 3.13a4 4 0 0 1 0 7.75']){
+        const path=document.createElementNS(ns,'path');path.setAttribute('d',d);icon.append(path);
+      }
+      launch.append(icon,dot,launchText);
+      launch.setAttribute('aria-expanded','false');launch.setAttribute('aria-controls','bs-wp-panel');
+      const panel=el('section','wp-panel',undefined,{id:'bs-wp-panel','aria-label':'Watch Party'});
+      const head=el('div','wp-head');
+      head.append(el('div','wp-title','Watch Party'),btn('×','wp-close',()=>{setOpen(false);if(document.body.classList.contains('bs-native-player'))window.BSNative?.close();}));
+      head.lastElementChild.setAttribute('aria-label','Close watch party panel');
+      const errorBox=el('div','wp-error','',{role:'status'});
+      const lobby=el('div','wp-stack');
+      const server= input('https://your-relay.example',300,api.settings.get('server'));
+      const name= input('Display name',32,api.settings.get('name'));
+      const invite= input('XXXX-XXXX-XXXX',20);
+      const createButton=btn('Create room','wp-primary',()=>begin('create'));
+      const joinButton=btn('Join room','wp-primary',()=>begin('join'));
+      const joinRow=el('div','wp-row wp-join-row');joinRow.append(invite,joinButton);
+      invite.setAttribute('aria-label','Room invite code');
+      lobby.append(label('Relay URL',server),label('Display name',name),createButton,el('div','wp-muted','Have an invite?'),joinRow,
+        el('div','wp-muted','Everyone plays their own copy of the same video. Only playback timing and chat are shared.'));
+      const isTV=document.body.classList.contains('bs-native-player');
+      const active=el('div','wp-stack');
+      const roomHeader=el('div','wp-row');
+      const roomCode=el('div','wp-code wp-wide','');
+      const copyButton=btn('Copy','',async()=>{
+        if(!session)return;
+        const sessionCode=displayCode(session.room);
+        try{await navigator.clipboard.writeText(sessionCode);if(alive)api.ui.toast('Room code copied',{kind:'success'});}
+        catch{if(alive){const range=document.createRange();range.selectNodeContents(roomCode);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range);setNotice('Select and copy the room code.');}}
+      });
+      roomHeader.append(roomCode,copyButton);
+      const status=el('div','wp-status','',{role:'status'});
+      const openTitle=btn('Open host’s title','wp-wide',()=>{const link=detailLink(remote?.state);if(link){location.hash=link;setOpen(false);}});
+      const controls=el('div','wp-row');
+      const follow=el('input','',undefined,{type:'checkbox'});follow.checked=true;
+      const followLabel=el('label','wp-follow wp-wide');followLabel.append(follow,el('span','','Follow host'));
+      const syncButton=btn('Resync','',()=>{following=true;follow.checked=true;playFailed=false;lastSeek=-Infinity;lastToggle=-Infinity;send({type:'sync'});syncGuest(true);});
+      controls.append(followLabel,syncButton);
+      const memberSection=el('div','');
+      const memberTitle=el('div','wp-sub','Members');
+      const memberList=el('div','wp-members');memberSection.append(memberTitle,memberList);
+      const chatSection=el('div','wp-chat-section');
+      const chatLog=el('div','wp-chat',undefined,{id:'bs-wp-chat-log',role:'log','aria-live':'polite','aria-label':'Watch party chat'});
+      const chatInput=input('Message…',400);
+      chatInput.setAttribute('aria-label','Chat message');
+      const sendButton=btn('Send','wp-primary',sendChat);
+      const chatRow=el('div','wp-row wp-chat-row',undefined,{id:'bs-wp-chat-composer'});chatRow.append(chatInput,sendButton);
+      const overlayControls=el('div','wp-overlay-controls');
+      const dragButton=btn('⠿','wp-drag',()=>{});
+      dragButton.setAttribute('title','Drag to move chat (or use arrow keys)');dragButton.setAttribute('aria-label','Move chat');
+      const composeButton=btn('✎','wp-compose',()=>{if(chatCollapsed)setCollapsed(false);wakeComposer();chatInput.focus();});
+      composeButton.setAttribute('title','Write a message');composeButton.setAttribute('aria-label','Write a message');
+      const collapseButton=btn('⌃','wp-collapse',()=>setCollapsed(!chatCollapsed));
+      collapseButton.setAttribute('aria-controls','bs-wp-chat-log bs-wp-chat-composer');
+      overlayControls.append(dragButton,composeButton,collapseButton);
+      chatSection.append(el('div','wp-sub wp-chat-title','Chat'),overlayControls,chatLog,chatRow);
+      chatRow.style.marginTop='7px';
+      const leaveButton=btn('Leave room','wp-danger',()=>leave(true));
+      const chatToggle=btn('Hide chat','wp-wide',()=>{chatVisible=!chatVisible;if(chatVisible)wakeComposer();repaint();});
+      function openTVChat(){
+        if(!session){setOpen(true);repaint();return false;}
+        chatVisible=true;setCollapsed(false);wakeComposer();setOpen(false);repaint();chatInput.focus();return true;
+      }
+      const openChat=btn('Open chat','wp-wide',()=>{openTVChat();window.BSNative?.chatOpened?.();});
+      if(isTV){
+        window.BSTVWatchChat=openTVChat;
+        window.BSTVWatchHideChat=()=>{chatVisible=false;repaint();};
+        api.onDispose(()=>{delete window.BSTVWatchChat;delete window.BSTVWatchHideChat;});
+      }
+      active.append(roomHeader,status,openTitle,controls,memberSection,chatSection,chatToggle);
+      if(isTV)active.append(openChat);
+      active.append(leaveButton);
+      panel.append(head,errorBox,lobby,active);
+      root.append(launch,panel);
+      api.addStyle(CSS);
+      api.dom.mount(document.body,root);
+      api.events.on(follow,'change',()=>{following=follow.checked;playFailed=false;if(following){lastSeek=-Infinity;lastToggle=-Infinity;send({type:'sync'});}});
+      for(const i of [server,name,invite,chatInput]) {
+        api.events.on(i,'keydown',e=>{e.stopPropagation();if(i===chatInput)wakeComposer();if(e.key==='Enter'){e.preventDefault();if(i===chatInput)sendChat();else if(i===invite)begin('join');}});
+        api.events.on(i,'keyup',e=>e.stopPropagation());
+      }
+      api.events.on(panel,'click',e=>e.stopPropagation());
+      api.events.on(panel,'pointerdown',e=>e.stopPropagation());
+      api.events.on(chatSection,'click',e=>e.stopPropagation());
+      api.events.on(chatSection,'pointerdown',e=>e.stopPropagation());
+      api.events.on(chatSection,'wheel',e=>e.stopPropagation());
+      api.events.on(chatSection,'pointerenter',wakeComposer);
+      api.events.on(chatSection,'pointermove',wakeComposer);
+      api.events.on(chatInput,'focus',wakeComposer);
+      api.events.on(chatInput,'input',wakeComposer);
+      
+      api.events.on(chatRow,'focusin',wakeComposer);
+      api.events.on(dragButton,'pointerdown',startDrag);
+      api.events.on(document,'pointermove',moveDrag);
+      api.events.on(document,'pointerup',endDrag);
+      api.events.on(document,'pointercancel',endDrag);
+      api.events.on(dragButton,'lostpointercapture',endDrag);
+      api.events.on(dragButton,'keydown',e=>{
+        const delta={ArrowLeft:[-16,0],ArrowRight:[16,0],ArrowUp:[0,16],ArrowDown:[0,-16]}[e.key];
+        if(!delta||!inPlayer)return;
+        e.preventDefault();e.stopPropagation();
+        const rect=chatSection.getBoundingClientRect();
+        setChatPosition(rect.left+delta[0],window.innerHeight-rect.bottom+delta[1]);
+        savePosition();
+      });
+      api.events.on(window,'resize',applyChatPosition);
+      api.events.on(launch,'pointerdown',e=>e.stopPropagation());
+      api.events.on(document,'fullscreenchange',mountForFullscreen);
+      api.settings.onChange('server',v=>{if(!session&&!intent)server.value=v;});
+      api.settings.onChange('name',v=>{if(!session&&!intent)name.value=v;});
+      api.routes.onChange(()=>{lastMedia=null;mediaChangedAt=clock();lastHostAt=-Infinity;playFailed=false;lastSeek=-Infinity;lastToggle=-Infinity;mountForFullscreen();});
+      api.onDispose(()=>{alive=false;if(socket){try{if(connected)socket.send(JSON.stringify({type:'leave'}));socket.close();}catch{}}socket=null;launch.remove();root.remove();});
+      api.timers.interval(tick,350);
+      mountForFullscreen();
+      repaint();
+
+      function mountForFullscreen(){
+        const fs=document.fullscreenElement;
+        const dest=fs && !['VIDEO','IFRAME','CANVAS','IMG'].includes(fs.tagName)?fs:document.body;
+        if(root.parentNode!==dest)dest.append(root);
+        const player=isTV||/^#\/player(?:\/|\?|$)/.test(api.routes.current());
+        const bar=player?api.dom.query(ROOT)?.querySelector(BAR):null;
+        const row=actionRow(bar);
+        const target=row||root;
+        if(launch.parentNode!==target){if(row)row.append(launch);else root.insertBefore(launch,panel);}
+        launch.className=row?'wp-native':'wp-launch';
+        if(player!==inPlayer){
+          inPlayer=player;
+          drag=null;chatSection.dataset.dragging='no';
+          if(player)wakeComposer();
+          root.dataset.player=player?'yes':'no';
+          repaint();
+          scrollChat();
+        }
+      }
+      function setOpen(v){
+        opened=v;root.dataset.roomOpen=v?'yes':'no';show(panel,v);launch.setAttribute('aria-expanded',v?'true':'false');
+        if(v)scrollChat();
+        applyChatPosition();
+      }
+      function setNotice(v){notice=v;errorBox.textContent=v;show(errorBox,!!v);}
+      function setStatus(v){if(v!==statusText){statusText=v;status.textContent=v;}}
+      function repaint(){
+        show(panel,opened);show(errorBox,!!notice);show(lobby,!session);show(active,!!session);
+        createButton.disabled=joinButton.disabled=server.disabled=name.disabled=invite.disabled=!!intent;
+        createButton.textContent=intent?.type==='create'?'Connecting…':'Create room';
+        joinButton.textContent=intent?.type==='join'?'Connecting…':'Join room';
+        launchText.textContent=session?'Watch Party · '+members.filter(m=>m.online).length:'Watch Party';
+        dot.dataset.online=connected?'yes':'no';
+        launch.setAttribute('title',launchText.textContent);
+        show(chatToggle,inPlayer);
+        chatToggle.textContent=chatVisible?'Hide chat':'Show chat';
+        const chatParent=inPlayer?root:active;
+        if(chatSection.parentNode!==chatParent){
+          if(inPlayer)root.append(chatSection);
+          else active.insertBefore(chatSection,chatToggle);
+        }
+        chatSection.className=inPlayer?'wp-chat-section wp-overlay':'wp-chat-section';
+        show(chatSection,!!session&&(!inPlayer||chatVisible));
+        updateChatControls();
+        applyChatPosition();
+        if(!session)return;
+        roomCode.textContent=displayCode(session.room);
+        leaveButton.textContent=session.host?'End party':'Leave room';
+        show(controls,!session.host);
+        syncButton.disabled=!connected;
+        chatInput.disabled=sendButton.disabled=!connected;
+        show(openTitle,!isTV&&!session.host&&!!detailLink(remote?.state)&&!sameMedia(stateFromPlayer(api.player.state()),remote?.state));
+      }
+      function wakeComposer(){
+        lastChatActivity=clock();
+        if(!composerActive){composerActive=true;updateChatControls();}
+      }
+      function updateChatControls(){
+        show(overlayControls,inPlayer);
+        const collapsed=inPlayer&&chatCollapsed;
+        show(chatLog,!collapsed);show(chatRow,!collapsed);
+        chatSection.dataset.collapsed=collapsed?'yes':'no';
+        const idle=inPlayer&&!composerActive;
+        chatRow.dataset.idle=idle?'yes':'no';
+        chatRow.setAttribute('aria-hidden',idle||collapsed?'true':'false');
+        chatInput.tabIndex=sendButton.tabIndex=idle||collapsed?-1:0;
+        collapseButton.textContent=collapsed?'⌄':'⌃';
+        collapseButton.setAttribute('aria-expanded',collapsed?'false':'true');
+        collapseButton.setAttribute('aria-label',collapsed?'Expand chat':'Collapse chat');
+        collapseButton.setAttribute('title',collapsed?'Expand chat':'Collapse chat');
+      }
+      function setCollapsed(value){
+        chatCollapsed=value;
+        if(value&&chatInput===document.activeElement)chatInput.blur();
+        if(!value){wakeComposer();collapseButton.dataset.unread="no";}
+        updateChatControls();applyChatPosition();
+        if(!value)scrollChat();
+      }
+      function updateComposer(t){
+        if(!inPlayer||!session||!chatVisible||chatCollapsed)return;
+        if(composerActive&&t-lastChatActivity>=COMPOSER_IDLE_MS&&
+           !chatInput.value.trim()&&!drag){
+          if(document.activeElement===chatInput)chatInput.blur();
+          if(document.activeElement===sendButton)sendButton.blur();
+          composerActive=false;updateChatControls();
+        }
+      }
+      const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
+      function applyChatPosition(){
+        if(!inPlayer||!savedPosition){
+          chatSection.style.left='';chatSection.style.right='';chatSection.style.bottom='';
+          chatSection.dataset.customPosition='no';
+          return;
+        }
+        if(chatSection.hidden)return;
+        const w=window.innerWidth,h=window.innerHeight,rect=chatSection.getBoundingClientRect();
+        if(!(w>0&&h>0&&rect.width>0))return;
+        chatSection.dataset.customPosition='yes';
+        chatSection.style.right='auto';
+        chatSection.style.left=clamp(savedPosition.x*w,8,Math.max(8,w-rect.width-8))+'px';
+        chatSection.style.bottom=clamp(savedPosition.y*h,8,Math.max(8,h-rect.height-8))+'px';
+      }
+      function setChatPosition(left,bottom){
+        const w=window.innerWidth,h=window.innerHeight,rect=chatSection.getBoundingClientRect();
+        if(!(w>0&&h>0&&rect.width>0))return;
+        savedPosition={x:clamp(left,8,Math.max(8,w-rect.width-8))/w,y:clamp(bottom,8,Math.max(8,h-rect.height-8))/h};
+        applyChatPosition();
+      }
+      function savePosition(){if(savedPosition)api.storage?.set('chatPosition',savedPosition);}
+      function startDrag(e){
+        if(!inPlayer||!chatVisible||e.button!==0||drag)return;
+        e.preventDefault();e.stopPropagation();
+        const rect=chatSection.getBoundingClientRect();
+        drag={id:e.pointerId,x:e.clientX,y:e.clientY,left:rect.left,bottom:window.innerHeight-rect.bottom};
+        dragButton.setPointerCapture?.(e.pointerId);
+        chatSection.dataset.dragging='yes';
+        wakeComposer();
+      }
+      function moveDrag(e){
+        if(!drag||e.pointerId!==drag.id)return;
+        e.preventDefault();e.stopPropagation();
+        setChatPosition(drag.left+e.clientX-drag.x,drag.bottom-(e.clientY-drag.y));
+      }
+      function endDrag(e){
+        if(!drag||e.pointerId!==drag.id)return;
+        const id=drag.id;drag=null;chatSection.dataset.dragging='no';
+        if(dragButton.hasPointerCapture?.(id))dragButton.releasePointerCapture(id);
+        savePosition();wakeComposer();
+      }
+      function renderMembers(){
+        memberTitle.textContent='Members · '+members.length;
+        memberList.replaceChildren();
+        for(const m of members) {
+          const suffix=(m.host?' · Host':'')+(m.id===session?.id?' · You':'')+(!m.online?' · Offline':'');
+          const chip=el('span','wp-member',String(m.name).slice(0,32)+suffix);chip.dataset.offline=m.online?'no':'yes';
+          memberList.append(chip);
+        }
+      }
+      function scrollChat(){chatLog.scrollTop=chatLog.scrollHeight;}
+      function renderChat(){
+        chatLog.replaceChildren();
+        if(!messages.length)chatLog.append(el('div','wp-muted wp-empty','No messages yet.'));
+        for(const m of messages.slice(-40)){
+          const row=el('div','wp-message'), who=String(m.name).slice(0,32);
+          const sender=el('b','',who+': ');
+          const palette=['#bb9aff','#77dfff','#87eaa1','#ffac87','#ff8ebc','#f8d875','#9fbbff','#73e0ca'];
+          let hash=0;for(const c of String(m.from||who))hash=(hash*31+c.charCodeAt(0))>>>0;
+          sender.style.color=palette[hash%palette.length];
+          row.append(sender,document.createTextNode(String(m.text).slice(0,400)));chatLog.append(row);
+        }
+        scrollChat();applyChatPosition();
+      }
+      function sendChat(){
+        const text=chatInput.value.trim();
+        if(text&&send({type:'chat',text:text.slice(0,400)})){chatInput.value='';wakeComposer();}
+      }
+      function send(data){
+        if(!socket || socket.readyState!==1)return false;
+        try{socket.send(JSON.stringify(data));return true;}catch{return false;}
+      }
+      function begin(type){
+        if(intent||session)return;
+        setNotice('');
+        let url;
+        try{url=endpoint(server.value);}catch(e){setNotice(e.message);return;}
+        const room=code(invite.value);
+        if(type==='join'&&!validCode(room)){setNotice('Enter the 12-character room code.');return;}
+        const who=name.value.trim().slice(0,32)||'Guest';
+        api.settings.set('server',server.value.trim());api.settings.set('name',who);
+        intent={type,protocol:1,name:who,...(type==='join'?{room}:{}) ,url};
+        retryCount=0;lostAt=0;connect();repaint();
+      }
+      function connect(){
+        if(!alive||socket||(!intent&&!session))return;
+        const plan=session?{type:'resume',protocol:1,room:session.room,token:session.token,url:session.url}:intent;
+        let ws;
+        try{ws=new WebSocket(plan.url);}catch(e){connectionLost('Unable to connect to the relay.');return;}
+        socket=ws;handshakeAt=clock();lastPacketAt=clock();
+        ws.onopen=()=>{if(!alive||socket!==ws)return;const {url,...hello}=plan;send(hello);};
+        ws.onmessage=e=>{
+          if(!alive||socket!==ws)return;
+          let message;try{message=JSON.parse(e.data);}catch{return;}
+          if(!message||typeof message!=='object')return;
+          lastPacketAt=clock();handle(message,ws,plan);
+        };
+        ws.onerror=()=>{}; // close or handshake timeout handles failure
+        ws.onclose=e=>{
+          if(!alive||socket!==ws)return;
+          socket=null;connected=false;
+          if(e.code===4001){clearRoom('Your party session moved to another client.');return;}
+          connectionLost(isTV?'Could not connect. Check the HTTPS relay URL, server status and ALLOWED_ORIGINS (include https://betterstremio.invalid).':'Could not connect. Check the relay URL and that the server is running.');
+        };
+      }
+      function connectionLost(reason){
+        connected=false;
+        if(session){
+          if(!lostAt)lostAt=clock();
+          retryAt=clock()+Math.min(8000,1000*2**Math.min(retryCount++,3));
+          setStatus('Connection lost · reconnecting…');
+        } else {
+          intent=null;setNotice(reason);setOpen(true);
+        }
+        repaint();
+      }
+      function handle(m,ws,plan){
+        if(m.type==='error'){
+          if(!connected){clearRoom(String(m.message||'Room request failed.').slice(0,150));return;}
+          setNotice(String(m.message||'Relay error').slice(0,150));return;
+        }
+        if(m.type==='welcome'){
+          if(m.protocol!==1||!validCode(m.room)||typeof m.token!=='string'||!/^[\w-]{43}$/.test(m.token)||typeof m.id!=='string'){
+            clearRoom('Incompatible relay.');return;
+          }
+          const isNew=!session;
+          session={room:m.room,token:m.token,id:m.id,host:m.host===true,url:plan.url};
+          intent=null;connected=true;lostAt=0;retryCount=0;retryAt=0;revision=-1;remote=null;
+          lastHostAt=-Infinity;lastHost=null;lastPing=-Infinity;lastSeek=-Infinity;lastToggle=-Infinity;playFailed=false;rtt=0;
+          if(isNew){following=true;chatVisible=true;chatCollapsed=false;collapseButton.dataset.unread='no';chatInput.value='';wakeComposer();follow.checked=true;setOpen(isTV||!inPlayer);}
+          setNotice('');members=Array.isArray(m.members)?m.members.slice(0,12):[];
+          messages=Array.isArray(m.messages)?m.messages.slice(-40):[];
+          applyState(m.playback);
+          renderMembers();renderChat();repaint();
+          if(isNew)api.ui.toast(session.host?'Watch party created':'Joined watch party',{kind:'success'});
+          tick();return;
+        }
+        if(!connected||!session)return;
+        if(m.type==='members') {
+          members=Array.isArray(m.members)?m.members.slice(0,12):[];
+          hostOnline=m.hostOnline===true;renderMembers();repaint();
+        }else if(m.type==='state')applyState(m);
+        else if(m.type==='chat'&&typeof m.text==='string'&&typeof m.name==='string'){
+          if(!messages.some(x=>x.id===m.id)){messages.push(m);messages=messages.slice(-40);renderChat();if(inPlayer&&chatCollapsed&&m.from!==session.id)collapseButton.dataset.unread='yes';}
+          if(!opened&&!(inPlayer&&chatVisible)&&m.from!==session.id)api.ui.toast(String(m.name).slice(0,32)+': '+m.text.slice(0,100),{duration:2800});
+        }else if(m.type==='pong'&&Number.isFinite(m.stamp)){
+          const measured=clock()-m.stamp;if(measured>=0&&measured<10000)rtt=rtt?rtt*.7+measured*.3:measured;
+        }else if(m.type==='ended')clearRoom(String(m.message||'Party ended').slice(0,150));
+      }
+      function applyState(m){
+        if(!m||m.type!=='state'||!Number.isInteger(m.revision)||m.revision<revision)return;
+        revision=m.revision;hostOnline=m.hostOnline===true;
+        const s=m.state;
+        if(s && validTitle.test(s.title||'') && typeof s.episode==='string' && detailLink(s) &&
+          Number.isFinite(s.position)&&Number.isFinite(s.duration)&&s.duration>0&&s.duration<=86400&&s.position>=0&&s.position<=s.duration+.5&&
+          Number.isFinite(s.rate)&&s.rate>=.1&&s.rate<=4&&typeof s.paused==='boolean'&&typeof s.buffering==='boolean'){
+          remote={state:s,received:clock(),age:Math.max(0,Math.min(120000,Number(m.ageMs)||0))+Math.min(1500,rtt/2)};
+        }else remote=null;
+        repaint();
+      }
+      function clearRoom(message=''){
+        const ws=socket;socket=null;connected=false;session=null;intent=null;retryAt=0;lostAt=0;
+        remote=null;members=[];messages=[];revision=-1;hostOnline=false;lastHost=null;playFailed=false;
+        if(ws)try{ws.close();}catch{}
+        setNotice(message);repaint();
+      }
+      function leave(explicit){
+        if(explicit&&connected)send({type:'leave'});
+        clearRoom('');setOpen(true);
+      }
+      function tick(){
+        if(!alive)return;
+        mountForFullscreen();
+        const t=clock();
+        updateComposer(t);applyChatPosition();
+        if(socket&&!connected&&t-handshakeAt>10000){const ws=socket;socket=null;try{ws.close();}catch{}connectionLost('Relay did not respond. Check the URL and server status.');}
+        if(socket&&connected&&t-lastPacketAt>20000){const ws=socket;socket=null;try{ws.close();}catch{}connectionLost('Connection timed out.');}
+        if(!socket&&session&&lostAt){
+          if(t-lostAt>85000){clearRoom('Reconnect window expired. Join a new room.');return;}
+          if(t>=retryAt)connect();
+        }
+        if(!session||!connected)return;
+        if(t-lastPing>=4000){lastPing=t;send({type:'ping',stamp:t});}
+        if(session.host)publishHost(t);
+        else syncGuest(false);
+      }
+      function publishHost(t){
+        const p=stateFromPlayer(api.player.state());
+        const changed=!!p!==!!lastHost || (p&&lastHost&&(!sameMedia(p,lastHost)||p.paused!==lastHost.paused||p.buffering!==lastHost.buffering||p.rate!==lastHost.rate||Math.abs(p.position-targetTime(lastHost,t-lastHostAt))>1));
+        if(changed||t-lastHostAt>=1400){
+          if(send({type:'state',state:p})){lastHost=p;lastHostAt=t;}
+        }
+        setStatus(p?(p.buffering?'Host · buffering':p.paused?'Host · paused':'Host · playing')+' · '+Math.floor(p.position/60)+':'+String(Math.floor(p.position%60)).padStart(2,'0'):'Host · open a movie or episode to synchronize.');
+      }
+      function syncGuest(force){
+        if(!session||session.host||!connected||!following){
+          if(session&&!session.host&&connected)setStatus('Following is off · you control playback.');
+          return;
+        }
+        const t=clock(), host=remote?.state;
+        if(!hostOnline){setStatus('Host disconnected · synchronization suspended.');return;}
+        if(!host||t-remote.received+remote.age>10000){setStatus('Waiting for the host to open or resume playback.');return;}
+        const p=stateFromPlayer(api.player.state());
+        if(!p||!sameMedia(p,host)){setStatus('Open the same movie or episode as the host.');repaint();return;}
+        if(!sameCut(p,host)){setStatus('Different video duration · choose the same cut as the host.');return;}
+        const media=JSON.stringify([p.title,p.episode,p.duration]);
+        if(lastMedia!==media){lastMedia=media;mediaChangedAt=t;lastSeek=-Infinity;lastToggle=-Infinity;playFailed=false;}
+        if(p.buffering){setStatus('Buffering · will synchronize when ready.');return;}
+        // Ignore transient engine state just after a navigation unless the guest explicitly resyncs.
+        if(!force&&t-mediaChangedAt<500){setStatus('Matching video…');return;}
+        const shouldPause=host.paused||host.buffering;
+        const desired=targetTime(host,t-remote.received+remote.age);
+        const drift=desired-p.position;
+        if(shouldPause&&!p.paused&&t-lastToggle>=1200){
+          lastToggle=t;api.player.pause();
+        }
+        if((force||Math.abs(drift)>(shouldPause ? .55 : 1.35))&&t-lastSeek>=1600){
+          lastSeek=t;
+          if(!api.player.seek(desired)){setStatus('Seek unavailable · try the built-in player.');return;}
+          // Give the engine a moment to complete the seek before attempting resume.
+          if(!shouldPause&&p.paused){setStatus('Synchronizing position…');return;}
+        }
+        if(!shouldPause&&p.paused&&!playPending&&t-lastToggle>=1800&&t-lastSeek>=500){
+          lastToggle=t;playPending=true;
+          const savedSession=session, savedMedia=media;
+          const current=()=>alive&&connected&&session===savedSession&&following&&lastMedia===savedMedia&&
+            remote?.state&&!remote.state.paused&&!remote.state.buffering&&sameMedia(stateFromPlayer(api.player.state()),remote.state);
+          resumePlayer(api,current).then(ok=>{if(current())playFailed=!ok;}).catch(()=>{if(current())playFailed=true;}).finally(()=>{playPending=false;});
+        }
+        if(!p.paused||shouldPause)playFailed=false;
+        if(playFailed&&!shouldPause&&p.paused)setStatus('Press Play once to resume · this player may block automatic playback.');
+        else if(Math.abs(p.rate-host.rate)>.05&&!shouldPause)setStatus('Different playback speed · match the host’s speed.');
+        else if(host.buffering)setStatus('Host is buffering · paused.');
+        else if(host.paused)setStatus('Host paused · synchronized.');
+        else if(p.paused)setStatus('Resuming playback…');
+        else if(Math.abs(drift)>1.35)setStatus('Correcting playback offset…');
+        else setStatus('In sync · following host.');
+      }
+    }
+  };
+})()
+)}];
+(() => {
+  const native=window.BSNative;
+  if(!native)return;
+  const mode=typeof native.mode==='function'?native.mode():'settings';
+  document.body.classList.add(mode==='player'?'bs-native-player':'bs-native-settings');
+  let player=null;
+  window.__bstvPlayer={state:()=>player,seek:secs=>command('seek',secs),pause:()=>command('pause'),play:()=>command('play')};
+  function command(action,seconds=0){return Boolean(player&&Number.isFinite(seconds)&&native.command(action,seconds,player.episodeKey));}
+  if(!Object.hasOwn)Object.hasOwn=(obj,key)=>Object.prototype.hasOwnProperty.call(obj,key);
+  if(!window.queueMicrotask)window.queueMicrotask=fn=>Promise.resolve().then(fn);
+  const net=window.fetch.bind(window);
+  window.fetch=async function(input,opts={}){
+    const raw=typeof input==='string'?input:input.url;
+    const u=new URL(raw,location.href);
+    if(['api.introdb.app','api.theintrodb.org','introhater.com'].includes(u.hostname)&&u.protocol==='https:'&&(opts.method||'GET')==='GET'){
+      if(opts.signal&&opts.signal.aborted)throw new DOMException('Aborted','AbortError');
+      const response=JSON.parse(native.introGet(u.href));
+      if(opts.signal&&opts.signal.aborted)throw new DOMException('Aborted','AbortError');
+      return new Response(response.body||null,{status:response.status,headers:{'Content-Type':'application/json'}});
+    }
+    return net(input,opts);
+  };
+  function refresh(){
+    try{player=JSON.parse(native.state());}catch{player=null;}
+    const inPlayer=typeof native.inPlayer==='function'?native.inPlayer():true;
+    const route=mode==='settings'?'#/settings/betterstremio':player?'#/player/tv/native/'+encodeURIComponent(player.type)+'/'+encodeURIComponent(player.titleKey)+'/'+encodeURIComponent(player.episodeKey):inPlayer?'#/player/tv':'#/home';
+    if(location.hash!==route)location.hash=route;
+  }
+  refresh();setInterval(refresh,250);
+  // Native settings and player plugins share the same preferences. Import old
+  // WebView values on first read, but never overwrite a native change.
+  const storage=typeof native.prefGet==='function'?{
+    getItem(k){
+      const current=native.prefGet(k),legacy=localStorage.getItem(k);
+      if(k==='betterstremio.preferences.v2'&&legacy!==null){
+        try{const merged=JSON.stringify({...JSON.parse(legacy),...JSON.parse(current||'{}')});if(current!==merged)native.prefSet(k,merged);return merged;}catch{}
+      }
+      if(current!==null&&current!==undefined)return current;
+      if(legacy!==null)native.prefSet(k,legacy);
+      return legacy;
+    },
+    setItem(k,v){native.prefSet(k,v);localStorage.setItem(k,v);},
+    removeItem(k){native.prefRemove(k);localStorage.removeItem(k);}
+  }:localStorage;
+  const manager=createModManager(BSTV_ENTRIES,{storage,document,window,log:(...x)=>console.log('[BetterStremio TV]',...x)});
+  manager.initialize();
+  window.BSTVSyncPrefs=()=>manager.syncFromStorage();
+  const panel=document.getElementById('bs-panel'),list=document.getElementById('bs-list');
+  function render(){
+    const old=[...list.querySelectorAll('button,input,select')].indexOf(document.activeElement);
+    list.replaceChildren();
+    for(const p of manager.snapshot()){
+      const row=document.createElement('section');
+      const title=document.createElement('strong');title.textContent=p.title;row.append(title);
+      const b=document.createElement('button');b.textContent=p.blocked?'Needs TV port':p.enabled?'Disable':'Enable';b.disabled=p.blocked;
+      b.onclick=()=>{manager.setEnabled(p.id,!p.enabled);render();};row.append(b);
+      if(p.error){const err=document.createElement('small');err.textContent=p.error;row.append(err);}
+      for(const f of p.settings){
+        const label=document.createElement('label');label.textContent=f.label||f.key;let field;
+        if(f.type==='select'){field=document.createElement('select');for(const o of f.options||[]){const op=document.createElement('option');op.textContent=o.label;op.value=o.value;field.append(op);}field.value=f.value;}
+        else{field=document.createElement('input');field.type=f.type==='toggle'?'checkbox':f.type==='number'?'number':'text';if(f.type==='toggle')field.checked=Boolean(f.value);else field.value=f.value??'';if(f.min!==undefined)field.min=f.min;if(f.max!==undefined)field.max=f.max;if(f.step!==undefined)field.step=f.step;}
+        field.onchange=()=>manager.setSetting(p.id,f.key,f.type==='toggle'?field.checked:f.type==='number'?Number(field.value):field.value);label.append(field);row.append(label);
+      }
+      list.append(row);
+    }
+    if(old>=0){const controls=list.querySelectorAll('button,input,select');focus(controls[Math.min(old,controls.length-1)]);}
+
+  }
+  const status=document.getElementById('bs-update-status'),update=document.getElementById('bs-update');
+  function updateStatus(){if(typeof native.updateStatus==='function')status.textContent='Runtime '+native.runtimeVersion()+' · '+native.updateStatus();}
+  update.onclick=()=>{if(typeof native.update==='function'){native.update();updateStatus();}};
+  if(mode==='settings'){updateStatus();setInterval(updateStatus,1000);}
+  function focus(el){if(!el)return;el.focus();if(el.scrollIntoView)el.scrollIntoView({block:'nearest',inline:'nearest'});}
+  window.BSTVOpen=()=>{if(mode!=='settings')return;panel.hidden=false;render();focus(update);};
+  const actions=document.createElement('div');actions.id='bs-actions';actions.hidden=true;
+  actions.style.cssText='position:fixed;right:5%;bottom:15%;z-index:2147483600;background:#241d35ed;padding:18px;border-radius:14px;display:flex;flex-direction:column;gap:12px;min-width:250px';
+  actions.innerHTML='<strong>BetterStremio</strong>';document.body.append(actions);
+  const css=document.createElement('style');css.textContent='#bs-actions[hidden]{display:none!important}';document.head.append(css);
+  function action(label,fn){const button=document.createElement('button');button.textContent=label;button.onclick=fn;actions.append(button);return button;}
+  function closeWatch(){const launch=document.querySelector('#bs-wp-launch');if(launch?.getAttribute('aria-expanded')==='true')launch.click();}
+  window.BSTVActions=()=>{
+    if(mode!=='player')return;
+    closeWatch();actions.replaceChildren();const heading=document.createElement('strong');heading.textContent='BetterStremio';actions.append(heading);
+    const watch=document.querySelector('#bs-wp-launch');const skip=document.querySelector('[data-bs-skip-intro] button');
+    if(watch){
+      action('Watch Party',()=>{actions.hidden=true;watch.click();setTimeout(()=>focus(visibleControls().find(x=>x.closest('#bs-wp-panel')&&!x.classList.contains('wp-close'))||visibleControls()[0]),50);});
+      action('Watch Party chat',()=>window.BSTVChatShortcut(false));
+    }
+    if(skip&&!skip.parentElement.hidden)action('Skip Intro',()=>{skip.click();native.close();});
+    if(!watch&&(!skip||skip.parentElement.hidden)){const msg=document.createElement('small');msg.textContent='Enable plugins in Stremio Settings → BetterStremio.';actions.append(msg);}
+    action('Back to video',()=>native.close());actions.hidden=false;focus(actions.querySelector('button'));
+  };
+  window.BSTVChatShortcut=(keyboard=true)=>{
+    actions.hidden=true;closeWatch();
+    if(typeof window.BSTVWatchChat!=='function'){
+      native.hint?.('Enable Watch Party in BetterStremio settings');native.close();return;
+    }
+    const composing=window.BSTVWatchChat();
+    native.chatOpened?.();
+    if(composing&&keyboard)window.BSTVRemote('enter');
+    else if(!composing)setTimeout(()=>focus(visibleControls().find(x=>x.closest('#bs-wp-panel')&&!x.classList.contains('wp-close'))||visibleControls()[0]),50);
+  };
+  window.BSTVClose=(hideChat=false)=>{actions.hidden=true;closeWatch();if(hideChat)window.BSTVWatchHideChat?.();const grip=document.querySelector('#bs-wp .wp-drag');if(grip)grip.dataset.tvMoving='no';};
+  function visibleControls(){
+    let root=mode==='settings'?panel:!actions.hidden?actions:document.querySelector('#bs-wp-panel:not([hidden])')||document.querySelector('#bs-wp .wp-overlay:not([hidden])')||document.body;
+    return [...root.querySelectorAll('button,input,select,textarea,[tabindex="0"]')].filter(x=>!x.disabled&&x.tabIndex>=0&&!x.closest('[hidden],[aria-hidden="true"]')&&x.getClientRects().length>0&&getComputedStyle(x).display!=='none'&&getComputedStyle(x).visibility!=='hidden');
+  }
+  let requestId=0,pendingText=null;
+  window.BSTVTextResult=(id,value)=>{
+    if(!pendingText||pendingText.id!==id)return;
+    const el=pendingText.el;pendingText=null;
+    if(!el.isConnected)return;
+    el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));focus(el);
+  };
+  window.BSTVRemote=key=>{
+    const controls=visibleControls();if(!controls.length)return;
+    const current=document.activeElement;let i=controls.indexOf(current);
+    if(i<0){focus(controls[0]);return;}
+    if(current.classList.contains('wp-drag')){
+      if(key==='enter'){
+        const moving=current.dataset.tvMoving!=='yes';current.dataset.tvMoving=moving?'yes':'no';
+        current.setAttribute('aria-label',moving?'Moving chat: use arrows, press select to finish':'Move chat');return;
+      }
+      if(current.dataset.tvMoving==='yes'){
+        current.dispatchEvent(new KeyboardEvent('keydown',{key:{up:'ArrowUp',down:'ArrowDown',left:'ArrowLeft',right:'ArrowRight'}[key],bubbles:true,cancelable:true}));return;
+      }
+    }
+    if(key==='enter'){
+      if(current.tagName==='SELECT'){const j=current.selectedIndex;current.selectedIndex=(j+1)%current.options.length;current.dispatchEvent(new Event('change',{bubbles:true}));}
+      else if(current.tagName==='INPUT'&&['text','number','password','email','search','url'].includes(current.type)||current.tagName==='TEXTAREA'){focus(current);
+        if(typeof native.editText==='function'){
+          const id=String(++requestId);pendingText={id,el:current};
+          native.editText(id,current.getAttribute('aria-label')||current.closest('label')?.textContent||current.placeholder||'Enter text',current.value,current.maxLength>0?current.maxLength:1000,current.type==='number');
+        }else if(typeof native.keyboard==='function')native.keyboard();}
+      else current.click();return;
+    }
+    if(current.tagName==='SELECT'&&(key==='left'||key==='right')){current.selectedIndex=(current.selectedIndex+current.options.length+(key==='right'?1:-1))%current.options.length;current.dispatchEvent(new Event('change',{bubbles:true}));return;}
+    if(key==='left'||key==='right'){
+      const r=current.getBoundingClientRect(),cx=r.x+r.width/2,cy=r.y+r.height/2;let target=null,best=Infinity;
+      for(const el of controls){if(el===current)continue;const b=el.getBoundingClientRect(),dx=b.x+b.width/2-cx,dy=b.y+b.height/2-cy;const d=key==='left'?-dx:dx;if(d>0&&Math.abs(dy)<Math.max(r.height,b.height)*.7&&d+Math.abs(dy)*4<best){target=el;best=d+Math.abs(dy)*4;}}
+      if(target){focus(target);return;}
+    }
+    const step=key==='up'||key==='left'?-1:1;focus(controls[Math.max(0,Math.min(controls.length-1,i+step))]);
+  };
+  document.addEventListener('keydown',e=>{
+    const key={ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right',Enter:'enter'}[e.key];
+    if(key){e.preventDefault();window.BSTVRemote(key);}
+  });
+  if(mode==='settings')window.BSTVOpen();
+  native.ready?.();
+})();
+</script></body></html>
